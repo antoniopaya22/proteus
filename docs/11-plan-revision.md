@@ -352,6 +352,10 @@ sin restricción entrenada con variantes aditivas y atacante de caja blanca.
   solas, figuras sueltas, página de título, highlights y biografías en Word, declaración de
   intereses, resumen para el formulario y borrador de carta. `rebuild.sh` lo regenera todo. Lo
   pendiente antes de enviar está en su `README.md`.
+- [x] Guía de envío paso a paso en `paper/submission-cose/GUIA-ENVIO.md` (2026-12-03): veinte pasos
+  en cuatro fases, con las pantallas del formulario según el envío a JISA. La guía de autores
+  sigue sin poder leerse con herramientas (403); el texto de la moratoria se releyó en la página
+  de Elsevier y no ha cambiado.
 
 ### Revisión 12 (2026-11-22 02:40, al cerrar la ronda 11)
 
