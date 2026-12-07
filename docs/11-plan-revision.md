@@ -356,6 +356,10 @@ sin restricción entrenada con variantes aditivas y atacante de caja blanca.
   en cuatro fases, con las pantallas del formulario según el envío a JISA. La guía de autores
   sigue sin poder leerse con herramientas (403); el texto de la moratoria se releyó en la página
   de Elsevier y no ha cambiado.
+- [x] Versión definitiva (2026-12-07): los dos autores leyeron y aprobaron manuscrito, suplemento,
+  carta, página de título y biografías. Carpeta regenerada y etiquetada `submission-cose-v1` en el
+  repositorio del paper y en el público. Falta solo comprobar la guía de autores en el navegador
+  y enviar.
 
 ### Revisión 12 (2026-11-22 02:40, al cerrar la ronda 11)
 
