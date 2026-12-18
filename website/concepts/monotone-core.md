@@ -57,8 +57,12 @@ are not refitted.
 
 A sub-core whose benign scores tie at its maximum for more than the target
 false-positive rate cannot separate anything at that rate. This happens when a model
-saturates on a network unlike its training network. Such a sub-core can be left out of
-the maximum (`--exclude-saturated` in the H1 experiment); the result is still monotone.
+saturates on a network unlike its training network. The evaluation handles it by
+setting thresholds to a budget of alarms per hour instead of a share of flows: a
+detector that cannot meet the budget stays silent rather than flooding the analyst.
+Such a sub-core can also be left out of the maximum (`--exclude-saturated` in the H1
+experiment), which stays monotone, but that is not the configuration the manuscript
+reports.
 
 ## Local thresholds
 
@@ -72,17 +76,18 @@ score distributions of benign traffic differ too much. The training network is u
 learn the *shape* of the sub-cores; the test network decides where to cut. The same
 calibration data fits the $F_i$ of the calibrated maximum.
 
-## Proteus and Proteus-cert
+## Proteus-fast and Proteus-cert
 
-The same four sub-cores are trained twice, with different time scales:
+The same four sub-cores are trained twice, with different time scales and evidence:
 
-| Detector | Time scales | Behaviour |
-|---|---|---|
-| `proteus` | 10 s, 60 s, 600 s, 1 h, 6 h | Reacts quickly to bursts. Short-scale features carry a large certification slack, so many of its alerts are not certified. |
-| `proteus_cert` | 600 s, 1 h, 6 h | Slower to react, but its slack is small, so its alerts are usually certifiable. |
+| Detector | Model name | Time scales | Evidence | Behaviour |
+|---|---|---|---|---|
+| Proteus-fast | `proteus` | 10 s, 60 s, 600 s, 1 h, 6 h | every conserved counter | Reacts quickly to bursts. Short-scale features carry a large certification slack, so few of its alerts are certified. |
+| Proteus-cert | `proteus_cert_r` | 600 s, 1 h, 6 h | payload bytes and distinct counts | Slower to react, but its slack is small and connection reuse cannot lower its evidence, so its alerts are certified for about half of the campaigns it detects. |
 
-A deployment runs both: Proteus for timeliness, Proteus-cert as the certified floor.
-The [Certificate](certificate.md) page explains why the time scale decides the slack.
+Proteus runs both and alerts when either does: Proteus-fast for timeliness and
+coverage, Proteus-cert as the certified floor. The [Certificate](certificate.md) page
+explains why the time scale decides the slack.
 
 ## Why monotonicity
 
@@ -101,6 +106,28 @@ free-operation variant is the original input. When some operations re-time flows
 evidence can drop by a known amount per feature, and the worst case is the input shifted
 down by that amount. In both cases it is one model evaluation, with no search over
 variants and no randomisation.
+
+## Why monotone
+
+Monotonicity is what makes the certificate one model evaluation, and against an
+attacker that can raise the evidence freely it costs nothing. For any detector $g$,
+let $g_\downarrow(x) = \min_{y \ge x} g(y)$: it alerts at $x$ only if $g$ alerts at
+every point above it. $g_\downarrow$ is monotone, the largest monotone detector below
+$g$ (so it alerts on no benign point that $g$ does not), and an attacker that can move
+$x$ to any $y \ge x$ evades $g$ exactly where $g_\downarrow$ is silent. So no detector,
+however it is trained (adversarial training and augmentation included), detects more
+than a monotone one with no more false alarms against such an attacker. Free
+operations raise some counters together (an inserted packet also adds bytes), so they
+do not reach every point above $x$; against the attackers we ran, the same model
+without the constraint loses 1.8 to 8 times more to additive plans (8 times on busy
+victims). Rate thresholds on the same counters are the simplest monotone detector and
+share the certificate. Under attack they leave 2.1 times the damage of Proteus on the
+benchmark campaigns, a difference that is not significant in the paper's primary test
+(95% interval 0.97 to 4.3, p = 0.08; 2.0 times, 1.1 to 3.7, counting the strongest of
+its attackers per attack) and shrinks at other training seeds. In the large network the
+whole gap comes from connection reuse; in the small one it is already there for the
+plain attack. On busy victims the ratio is 1.3 (0.87 to 1.9) in the benchmark network
+and 3.2 (1.4 to 8.9) in an ISP network. Proteus raises fewer entity alarms.
 
 !!! note "Comparison detectors"
     The experiments also train unconstrained models on the same evidence

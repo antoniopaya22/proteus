@@ -62,9 +62,13 @@ subnúcleos no se vuelven a ajustar.
 
 Un subnúcleo cuyas puntuaciones benignas empatan en su máximo en una proporción mayor
 que la tasa de falsos positivos objetivo no puede separar nada a esa tasa. Esto ocurre
-cuando un modelo se satura en una red distinta de su red de entrenamiento. Ese
-subnúcleo se puede dejar fuera del máximo (`--exclude-saturated` en el experimento H1);
-el resultado sigue siendo monótono.
+cuando un modelo se satura en una red distinta de su red de entrenamiento. La
+evaluación lo resuelve fijando los umbrales a un presupuesto de alarmas por hora en
+lugar de a una proporción de flujos: un detector que no puede cumplir el presupuesto se
+queda callado en vez de inundar al analista. Ese subnúcleo también se puede dejar fuera
+del máximo (`--exclude-saturated` en el experimento H1), que sigue siendo monótono,
+pero no es la configuración que informa el manuscrito.
+
 
 ## Umbrales locales
 
@@ -78,18 +82,19 @@ distribuciones de puntuación del tráfico benigno difieren demasiado. La red de
 entrenamiento sirve para aprender la *forma* de los subnúcleos; la red de prueba decide
 dónde cortar. Los mismos datos de calibración ajustan las $F_i$ del máximo calibrado.
 
-## Proteus y Proteus-cert
+## Proteus-fast y Proteus-cert
 
-Los mismos cuatro subnúcleos se entrenan dos veces, con escalas de tiempo distintas:
+Los mismos cuatro subnúcleos se entrenan dos veces, con escalas de tiempo y evidencia
+distintas:
 
-| Detector | Escalas de tiempo | Comportamiento |
-|---|---|---|
-| `proteus` | 10 s, 60 s, 600 s, 1 h, 6 h | Reacciona rápido a las ráfagas. Las características de escala corta conllevan una holgura de certificación grande, así que muchas de sus alertas no están certificadas. |
-| `proteus_cert` | 600 s, 1 h, 6 h | Reacciona más despacio, pero su holgura es pequeña, así que sus alertas suelen ser certificables. |
+| Detector | Nombre del modelo | Escalas de tiempo | Evidencia | Comportamiento |
+|---|---|---|---|---|
+| Proteus-fast | `proteus` | 10 s, 60 s, 600 s, 1 h, 6 h | todos los contadores conservados | Reacciona rápido a las ráfagas. Las características de escala corta conllevan una holgura de certificación grande, así que pocas de sus alertas están certificadas. |
+| Proteus-cert | `proteus_cert_r` | 600 s, 1 h, 6 h | bytes de carga y recuentos distintos | Reacciona más despacio, pero su holgura es pequeña y la reutilización de conexiones no puede bajar su evidencia, así que sus alertas quedan certificadas en cerca de la mitad de las campañas que detecta. |
 
-Un despliegue ejecuta ambos: Proteus por rapidez y Proteus-cert como suelo certificado.
-La página [Certificado](certificate.md) explica por qué la escala de tiempo determina la
-holgura.
+Proteus ejecuta ambos y alerta cuando lo hace cualquiera: Proteus-fast por rapidez y
+cobertura, Proteus-cert como suelo certificado. La página [Certificado](certificate.md)
+explica por qué la escala de tiempo determina la holgura.
 
 ## Por qué la monotonía
 
@@ -109,6 +114,23 @@ Cuando algunas operaciones retemporizan flujos, la evidencia puede bajar en una
 cantidad conocida por característica, y el peor caso es la entrada desplazada hacia
 abajo en esa cantidad. En ambos casos es una sola evaluación del modelo, sin búsqueda
 sobre variantes y sin aleatorización.
+
+**Frente a quien puede subir la evidencia, no se pierde nada por exigirla.** Para
+cualquier detector $g$ sobre la evidencia, $g_\downarrow(x) = \min_{y \ge x} g(y)$ es
+monótono y es el mayor detector monótono por debajo de $g$, y un atacante que puede
+mover $x$ a cualquier $y \ge x$ evade $g$ justo donde $g_\downarrow$ calla. Ningún
+detector, se entrene como se entrene, detecta más que uno monótono con no más falsas
+alarmas frente a ese atacante. Con los atacantes que ejecutamos, el mismo modelo sin
+la restricción pierde entre 1,8 y 8 veces más con los planes aditivos (8 veces en
+víctimas con carga). Los umbrales de tasa sobre los mismos contadores son el detector
+monótono más simple y comparten el certificado. Bajo ataque dejan 2,1 veces el daño de
+Proteus en las campañas de los benchmarks, una diferencia que no es significativa en
+la prueba principal del paper (intervalo del 95 % de 0,97 a 4,3, p = 0,08; 2,0 veces,
+de 1,1 a 3,7, contando el más fuerte de sus atacantes en cada ataque) y que se reduce
+con otras semillas de entrenamiento. En la red grande toda la diferencia viene de la
+reutilización de conexiones; en la pequeña ya está con el ataque llano. En víctimas con
+carga la razón es 1,3 (de 0,87 a 1,9) en la red del benchmark y 3,2 (de 1,4 a 8,9) en
+la de un ISP. Proteus da menos alarmas por entidad.
 
 !!! note "Detectores de comparación"
     Los experimentos también entrenan modelos sin restricciones sobre la misma

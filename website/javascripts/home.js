@@ -1,4 +1,4 @@
-/* Proteus landing page: hero simulation, operation matrix, certificate and frontier widgets. */
+/* Proteus landing page: hero network scene, final tally, operation matrix, certificate and frontier widgets. */
 (function () {
   "use strict";
   if (!document.getElementById("lp")) return;
@@ -11,7 +11,7 @@
     stages: [["data", "convertir los datasets (una vez)"], ["h1", "detección entre redes"], ["review", "máximo sin monotonía, presupuestos"],
       ["ablation", "ablación de subnúcleos"], ["packets", "certificado sobre paquetes reales"], ["budget", "certificado por presupuesto"],
       ["frontier", "frontera de daño"], ["adaptive", "atacante adaptativo"], ["poisoning", "envenenamiento de líneas base"],
-      ["real", "CTU-13 y UNSW-NB15"], ["shell", "ataques a la capa por flujo"], ["cost", "coste por etapa"], ["tables", "tablas y figuras"]],
+      ["real", "CTU-13, UGR'16 y CIC-DDoS2019"], ["shell", "ataques a la capa por flujo"], ["cost", "coste por etapa"], ["tables", "tablas y figuras"]],
     stagesHead: "# etapas, en orden",
   } : {
     ops: ["pad every payload", "split each flow in three", "add decoy flows", "rotate source ports"],
@@ -19,54 +19,131 @@
     stages: [["data", "convert the datasets (once)"], ["h1", "detection across networks"], ["review", "unconstrained maximum, budgets"],
       ["ablation", "ablation of sub-cores"], ["packets", "certificate on real packets"], ["budget", "budget certificate"],
       ["frontier", "harm frontier"], ["adaptive", "adaptive attacker"], ["poisoning", "poisoning of baselines"],
-      ["real", "CTU-13 and UNSW-NB15"], ["shell", "attacks on the per-flow shell"], ["cost", "cost per stage"], ["tables", "tables and figures"]],
+      ["real", "CTU-13, UGR'16 and CIC-DDoS2019"], ["shell", "attacks on the per-flow shell"], ["cost", "cost per stage"], ["tables", "tables and figures"]],
     stagesHead: "# stages, in order",
   };
 
-  // ------------------------------------------------------------------- hero
-  (function hero() {
-    const g1 = document.getElementById("pv-g1");
-    if (!g1) return;
-    const g2 = document.getElementById("pv-g2");
-    const bar1 = g1.querySelector(".pv-gauge__bar"), bar2 = g2.querySelector(".pv-gauge__bar");
-    const worst = g2.querySelector(".pv-gauge__worst");
-    const counters = Array.from(document.querySelectorAll("#pv-counters b"));
-    const feats = Array.from(document.querySelectorAll("#pv-feats b"));
-    // per-flow features after each operation: they move both ways
-    const fv = [[0.30, 0.70, 0.60, 0.45], [0.75, 0.70, 0.60, 0.80], [0.75, 0.25, 0.20, 0.30], [0.75, 0.25, 0.20, 0.30], [0.75, 0.25, 0.20, 0.30]];
-    const v1 = document.getElementById("pv-v1"), v2 = document.getElementById("pv-v2");
-    const opN = document.getElementById("pv-n"), opT = document.getElementById("pv-op");
-    const THR = 0.5, SLACK = 0.1;
-    // per-flow score after each operation (moves both ways), counters (only grow)
-    const flow = [0.82, 0.66, 0.71, 0.54, 0.34];
-    const ev = [[0.55, 0.50, 0.20, 0.42], [0.55, 0.74, 0.20, 0.42], [0.80, 0.74, 0.20, 0.60], [0.95, 0.86, 0.46, 0.68], [0.95, 0.86, 0.46, 0.68]];
-    const score = (c) => Math.min(0.98, 0.32 + 0.45 * Math.max(...c) + 0.12 * c.reduce((a, b) => a + b, 0) / c.length);
-    const pct = (x) => `${Math.round(x * 100)}%`;
-    const thrPos = pct(THR);
-    g1.querySelector(".pv-gauge__thr").style.left = thrPos;
-    g2.querySelector(".pv-gauge__thr").style.left = thrPos;
-
-    function set(step, animate) {
-      const s1 = flow[step], c = ev[step], s2 = score(c);
-      const d = animate && !reduce ? 0.6 : 0;
-      gsap.to(bar1, { width: pct(s1), duration: d, ease: "power2.out" });
-      gsap.to(bar2, { width: pct(s2), duration: d, ease: "power2.out" });
-      gsap.to(worst, { left: pct(Math.max(0, s2 - SLACK)), duration: d, ease: "power2.out" });
-      counters.forEach((b, i) => gsap.to(b, { width: pct(c[i]), duration: d, ease: "power2.out" }));
-      feats.forEach((b, i) => { gsap.to(b, { width: pct(fv[step][i]), duration: d, ease: "power2.out" }); b.classList.toggle("is-down", step > 0 && fv[step][i] < fv[step - 1][i]); });
-      const caught = s1 >= THR;
-      v1.textContent = caught ? T.alert : T.missed;
-      v1.className = "pv-verdict " + (caught ? "is-alert" : "is-missed");
-      bar1.classList.toggle("is-missed", !caught);
-      v2.textContent = T.cert;
-      opN.textContent = step;
-      opT.textContent = step === 0 ? "·" : T.ops[step - 1];
-      if (animate && !reduce && step > 0) gsap.fromTo(opT, { opacity: 0, y: 6 }, { opacity: 1, y: 0, duration: 0.35 });
+  // ------------------------------------------------------------- hero field
+  // Traffic streams towards a gauge of evidence. Disguised packets are bigger and
+  // split in two, and still only add to the gauge: above the threshold the alert
+  // holds. Four phases loop: normal, flood, disguised flood, slowed down.
+  (function field() {
+    const c = document.getElementById("hv");
+    if (!c || !c.getContext) return;
+    const ctx = c.getContext("2d");
+    const L = JSON.parse(c.dataset.labels);
+    const PH = [[3200, 0.05, 0], [4200, 0.95, 0], [5600, 0.95, 1], [3600, 0.12, 0]];  // ms, attack rate, disguised
+    const THR = 0.5, SIG = "#14b86a", ATK = "#e08a2e", PAPER = "244, 243, 239";
+    let W = 0, H = 0, P = [], level = 0.1, phase = 0, t0 = 0, last = 0, raf = 0, on = false;
+    function size() {
+      const d = Math.min(2, window.devicePixelRatio || 1);
+      W = c.clientWidth; H = c.clientHeight; c.width = W * d; c.height = H * d; ctx.setTransform(d, 0, 0, d, 0, 0);
     }
-    set(0, false);
-    if (reduce) { set(4, false); return; }
-    let step = 0;
-    setInterval(() => { step = (step + 1) % 6; set(Math.min(step, 4), true); }, 1900);
+    const gx = () => W * 0.86, top = () => H * 0.2, bot = () => H * 0.8;
+    function spawn(atk, dis, y) {
+      P.push({ x: W * 0.3, y: y == null ? H * (0.14 + Math.random() * 0.72) : y, v: 2.4 + Math.random() * 2.6, atk: atk, dis: dis });
+    }
+    function draw(now) {
+      const dt = Math.min(48, now - last || 16) / 16; last = now;
+      if (now - t0 > PH[phase][0]) { phase = (phase + 1) % PH.length; t0 = now; }
+      const rate = PH[phase][1], dis = PH[phase][2];
+      if (Math.random() < 0.09 * dt) spawn(false, false);
+      for (let k = 0; k < 3; k++) if (Math.random() < rate * 0.3 * dt) {
+        const y = H * (0.14 + Math.random() * 0.72);
+        spawn(true, dis, y); if (dis && Math.random() < 0.45) spawn(true, dis, y + 9);   // a split connection
+      }
+      level += (0.08 - level) * 0.006 * dt;                       // evidence fades with time
+      ctx.clearRect(0, 0, W, H);
+      const x1 = gx(), yT = bot() - Math.min(1, level) * (bot() - top());
+      P = P.filter((p) => {
+        p.x += p.v * dt; const k = Math.max(0, (p.x - W * 0.3) / (x1 - W * 0.3));
+        p.y += (yT - p.y) * 0.035 * k * dt;
+        if (p.x >= x1) { level = Math.min(1.02, level + (p.atk ? (p.dis ? 0.0125 : 0.009) : 0.002)); return false; }
+        ctx.beginPath();
+        if (p.atk && p.dis) {                                     // padded: bigger, with a halo
+          ctx.arc(p.x, p.y, 5.4, 0, 6.3); ctx.strokeStyle = "rgba(224, 138, 46, .55)"; ctx.lineWidth = 1.4; ctx.stroke();
+          ctx.beginPath(); ctx.arc(p.x, p.y, 2.6, 0, 6.3); ctx.fillStyle = ATK; ctx.fill();
+        } else { ctx.arc(p.x, p.y, p.atk ? 2.6 : 1.8, 0, 6.3); ctx.fillStyle = p.atk ? ATK : "rgba(" + PAPER + ", .42)"; ctx.fill(); }
+        return true;
+      });
+      const hit = level >= THR, w = 22;
+      ctx.fillStyle = "rgba(" + PAPER + ", .08)"; ctx.fillRect(x1, top(), w, bot() - top());
+      ctx.fillStyle = hit ? SIG : "rgba(" + PAPER + ", .55)"; ctx.fillRect(x1, yT, w, bot() - yT);
+      const yThr = bot() - THR * (bot() - top());
+      ctx.setLineDash([4, 4]); ctx.strokeStyle = "rgba(" + PAPER + ", .7)"; ctx.lineWidth = 1.2;
+      ctx.beginPath(); ctx.moveTo(x1 - 26, yThr); ctx.lineTo(x1 + w + 10, yThr); ctx.stroke(); ctx.setLineDash([]);
+      ctx.font = "500 11px 'JetBrains Mono', ui-monospace, monospace"; ctx.textAlign = "right"; ctx.textBaseline = "middle";
+      ctx.fillStyle = "rgba(" + PAPER + ", .6)"; ctx.fillText(L.thr.toUpperCase(), x1 - 32, yThr);
+      ctx.textAlign = "center"; ctx.textBaseline = "alphabetic";
+      ctx.fillText(L.evidence.toUpperCase(), x1 + w / 2, bot() + 22);
+      ctx.fillStyle = hit ? SIG : "rgba(" + PAPER + ", .6)";
+      ctx.font = "600 12px 'JetBrains Mono', ui-monospace, monospace";
+      ctx.textAlign = "right"; ctx.fillText(hit ? L.alert : L.quiet.toUpperCase(), x1 + w, top() - 16);
+      ctx.fillStyle = "rgba(" + PAPER + ", .5)"; ctx.font = "500 11px 'JetBrains Mono', ui-monospace, monospace";
+      ctx.textAlign = "right"; ctx.fillText("● " + L.states[phase].toUpperCase(), x1 - 32, bot() + 22);
+      if (on) raf = requestAnimationFrame(draw);
+    }
+    function start() { if (on) return; on = true; last = t0 = performance.now(); raf = requestAnimationFrame(draw); }
+    function stop() { on = false; cancelAnimationFrame(raf); }
+    size(); window.addEventListener("resize", size);
+    if (reduce) {                                   // one still frame: a disguised flood, alert certified
+      const still = () => {
+        size(); P = []; level = 0.82; phase = 2; t0 = last = performance.now();
+        for (let k = 0; k < 34; k++) { spawn(true, true); P[k].x = W * (0.3 + Math.random() * 0.52); }
+        draw(performance.now());
+      };
+      still(); window.addEventListener("load", still); window.addEventListener("resize", still);
+      return;
+    }
+    new IntersectionObserver((es) => es.forEach((e) => (e.isIntersecting && !document.hidden ? start() : stop()))).observe(c);
+    document.addEventListener("visibilitychange", () => (document.hidden ? stop() : start()));
+  })();
+
+  // -------------------------------------------------------------- hero duel
+  // The same flood, seen by a detector that judges each connection and by
+  // Proteus, through five moments: quiet, flood, padding, more disguise, less traffic.
+  (function hero() {
+    const hd = document.getElementById("hd");
+    const data = document.getElementById("hd-data");
+    if (!hd || !data) return;
+    const D = JSON.parse(data.textContent);
+    const v1 = document.getElementById("hd-v1"), v2 = document.getElementById("hd-v2");
+    const bar = document.getElementById("hd-bar"), cap = document.getElementById("hd-cap");
+    const dots = document.getElementById("hd-dots").children;
+    // [verdict of the per-connection detector, verdict of Proteus, tally (% of the bar), attack level 0-3]
+    const STEPS = [["quiet", "quiet", 14, 0], ["alert", "alert", 62, 2], ["missed", "cert", 78, 2],
+                   ["missed", "cert", 94, 3], ["quiet", "quiet", 30, 1]];
+    let i = 0, id = 0;
+    function show(k) {
+      i = k % STEPS.length;
+      const [a, b, w, lvl] = STEPS[i];
+      v1.textContent = D.v[a]; v1.dataset.s = a;
+      v2.textContent = D.v[b]; v2.dataset.s = b;
+      bar.style.width = w + "%";
+      hd.dataset.level = lvl; hd.dataset.step = i;
+      cap.textContent = D.caps[i];
+      Array.prototype.forEach.call(dots, (d, n) => d.classList.toggle("is-on", n === i));
+    }
+    Array.prototype.forEach.call(dots, (d, n) => d.addEventListener("click", () => { show(n); restart(); }));
+    function restart() { clearInterval(id); if (!reduce) id = setInterval(() => show(i + 1), 4200); }
+    show(reduce ? 3 : 0);
+    restart();
+    document.addEventListener("visibilitychange", () => { if (document.hidden) clearInterval(id); else restart(); });
+  })();
+
+  // ------------------------------------------------------------ final tally
+  (function tally() {
+    const el = document.getElementById("lp-tally");
+    if (!el) return;
+    let n = 184223;
+    const fmt = (x) => String(x).replace(/\B(?=(\d{3})+(?!\d))/g, "\u202f");
+    el.textContent = fmt(n);
+    if (reduce) return;
+    let id = 0;
+    new IntersectionObserver((es) => es.forEach((e) => {
+      clearInterval(id);
+      if (e.isIntersecting) id = setInterval(() => { n += 3 + Math.floor(Math.random() * 37); el.textContent = fmt(n); }, 140);
+    })).observe(el);
   })();
 
   // --------------------------------------------------- operation matrix
@@ -151,12 +228,50 @@
     window.ScrollTrigger.create({ trigger: pre, start: "top 85%", once: true, onEnter: () => tl.play() });
   })();
 
+  // ------------------------------------------------------- one slide, one screen
+  // Sizes follow the window height (CSS), but wrapping depends on the width, so a
+  // section can still come out taller than the screen and be cut by the snap. Each
+  // section's content is zoomed out just enough to fit; below a legible floor the
+  // section is marked tall and scrolls normally.
+  (function fit() {
+    const mq = window.matchMedia("(min-width: 900px) and (min-height: 620px)");
+    const secs = Array.prototype.slice.call(document.querySelectorAll(".lp-hero, .lp-sec"));
+    const FLOOR = 0.8;
+    function run() {
+      secs.forEach((s) => {
+        const w = s.querySelector(".lp-wrap");
+        if (w) w.style.zoom = "";
+        s.classList.remove("is-tall");
+      });
+      if (!mq.matches) return;
+      const vh = window.innerHeight;
+      secs.forEach((s) => {
+        const w = s.querySelector(".lp-wrap");
+        if (!w) return;
+        let z = 1;
+        for (let i = 0; i < 5 && s.offsetHeight - vh > 1 && z > FLOOR; i++) {
+          const cs = getComputedStyle(s);
+          const room = vh - parseFloat(cs.paddingTop) - parseFloat(cs.paddingBottom);
+          z = Math.max(FLOOR, z * (room / w.getBoundingClientRect().height) * 0.995);
+          w.style.zoom = z;
+        }
+        s.classList.toggle("is-tall", s.offsetHeight - vh > 1);
+      });
+      if (window.ScrollTrigger) window.ScrollTrigger.refresh();
+    }
+    let timer = 0;
+    window.addEventListener("resize", () => { clearTimeout(timer); timer = setTimeout(run, 120); });
+    window.addEventListener("load", run);
+    if (document.fonts && document.fonts.ready) document.fonts.ready.then(run);
+    run();
+  })();
+
   // --------------------------------------------------------- reveals, nav
   if (!reduce && window.ScrollTrigger && gsap) {
     gsap.registerPlugin(window.ScrollTrigger);
-    gsap.from(".lp-hero__grid > div:first-child > *", { opacity: 0, y: 22, duration: 0.8, stagger: 0.08, ease: "power3.out" });
-    gsap.from(".lp-hero__viz", { opacity: 0, y: 30, duration: 1, ease: "power3.out", delay: 0.25 });
-    [".lp-split", ".lp-cols > div", ".om", ".pw", ".lp-code > *", ".lp-features > a", ".lp-table__row", ".lp-faq__list details"].forEach((sel) => {
+    gsap.from(".lp-hero .lp-tag, .lp-display, .lp-hero__side", { opacity: 0, y: 22, duration: 0.8, stagger: 0.08, ease: "power3.out" });
+    gsap.from(".sc", { opacity: 0, y: 30, duration: 1, ease: "power3.out", delay: 0.25 });
+    [".lp-split", ".lp-steps li", ".om", ".pw", ".lp-code > *", ".lp-links a", ".lp-table__row", ".lp-faq__list details"].forEach((sel) => {
       gsap.set(sel, { opacity: 0, y: 24 });
       window.ScrollTrigger.batch(sel, { start: "top 90%", once: true,
         onEnter: (els) => gsap.to(els, { opacity: 1, y: 0, duration: 0.7, stagger: 0.08, ease: "power3.out", overwrite: true }) });

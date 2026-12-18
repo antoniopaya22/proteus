@@ -83,6 +83,30 @@ def check(base: pd.DataFrame, var: pd.DataFrame, victim: str, port: int, delta: 
     return pd.DataFrame(rows)
 
 
+def combination(rng: np.random.Generator, k: int) -> dict:
+    """The ``k``-th random combination of free operations (the 0-th is the identity,
+    drawn anyway so that the stream of ``rng`` does not depend on it)."""
+    p = {"pad": int(rng.choice([0, 40, 400])), "insert": float(rng.choice([0, 0.2, 1.0])),
+         "hop": int(rng.choice([0, 3, 20])), "decoys": int(rng.choice([0, 500, 5000]))}
+    return {"pad": 0, "insert": 0.0, "hop": 0, "decoys": 0} if k == 0 else p
+
+
+def apply(pk: pd.DataFrame, p: dict, rng: np.random.Generator, attackers, victim: str,
+          port: int) -> pd.DataFrame:
+    """Packets of ``pk`` after the free operations of combination ``p``, in this order:
+    padding, extra packets, port hopping, SYN decoys to the service and to port 22."""
+    v = pk
+    if p["pad"]:
+        v = ops.pad(v, v["src"].isin(attackers).to_numpy(), p["pad"])
+    if p["insert"]:
+        v = ops.insert(v, v["src"].isin(attackers).to_numpy(), rng, p["insert"])
+    if p["hop"]:
+        v = ops.hop_ports(v, v["src"].isin(attackers).to_numpy(), rng, p["hop"])
+    if p["decoys"]:
+        v = ops.decoys(v, list(attackers), [(victim, port), (victim, 22)], p["decoys"], rng)
+    return v
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--pcap", type=Path, required=True)
@@ -98,8 +122,22 @@ def main() -> None:
     ap.add_argument("--taus", type=float, nargs="+", default=[10, 60, 600, 3600, 21600])
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--out", type=Path, default=Path("experiments/outputs/packet_check"))
+    ap.add_argument("--exporter", choices=["own", "nfstream"], default="own",
+                    help="who turns the packets into flow records: our exporter, or NFStream "
+                         "reading each variant from a pcap (needs the nfstream package)")
     args = ap.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
+
+    def to_flows(packets: pd.DataFrame) -> pd.DataFrame:
+        if args.exporter == "own":
+            return exporter.export(packets, active_s=args.delta)
+        import tempfile
+
+        from proteus.packets.external import export_nfstream
+        with tempfile.TemporaryDirectory() as tmp:
+            pcap.write(packets, Path(tmp) / "variant.pcap")
+            return export_nfstream(Path(tmp) / "variant.pcap", active_s=args.delta)
+
     if args.packets is not None and args.packets.exists():
         pk = pd.read_parquet(args.packets)
     else:
@@ -108,27 +146,15 @@ def main() -> None:
             pk.to_parquet(args.packets, index=False)
     print(f"{len(pk):,} packets", flush=True)
     atk = pk["src"].isin(args.attackers).to_numpy()
-    base = exporter.export(pk, active_s=args.delta)
+    base = to_flows(pk)
     print(f"{len(base):,} flows, {int(atk.sum()):,} attacker packets", flush=True)
     taus = tuple(args.taus)
     rng = np.random.default_rng(args.seed)
     results = []
     for k in range(args.variants):
-        p = {"pad": int(rng.choice([0, 40, 400])), "insert": float(rng.choice([0, 0.2, 1.0])),
-             "hop": int(rng.choice([0, 3, 20])), "decoys": int(rng.choice([0, 500, 5000]))}
-        if k == 0:
-            p = {"pad": 0, "insert": 0.0, "hop": 0, "decoys": 0}  # identity: sanity check
-        v = pk
-        if p["pad"]:
-            v = ops.pad(v, v["src"].isin(args.attackers).to_numpy(), p["pad"])
-        if p["insert"]:
-            v = ops.insert(v, v["src"].isin(args.attackers).to_numpy(), rng, p["insert"])
-        if p["hop"]:
-            v = ops.hop_ports(v, v["src"].isin(args.attackers).to_numpy(), rng, p["hop"])
-        if p["decoys"]:
-            v = ops.decoys(v, args.attackers, [(args.victim, args.port), (args.victim, 22)],
-                           p["decoys"], rng)
-        var = exporter.export(v, active_s=args.delta)
+        p = combination(rng, k)
+        v = apply(pk, p, rng, args.attackers, args.victim, args.port)
+        var = to_flows(v)
         r = check(base, var, args.victim, args.port, args.delta, taus, args.attackers)
         r["variant"], r["flows"] = k, len(var)
         for key, val in p.items():
@@ -137,7 +163,8 @@ def main() -> None:
         print(f"variant {k} {p}: {len(var):,} flows, violations {int(r['violations'].sum())}, "
               f"min ratio / bound {float((r['min_ratio'] / r['bound']).min()):.3f}", flush=True)
     res = pd.concat(results, ignore_index=True)
-    res.to_csv(args.out / f"packet_check_{args.victim}_{args.port}.csv", index=False)
+    suffix = "" if args.exporter == "own" else f"_{args.exporter}"
+    res.to_csv(args.out / f"packet_check_{args.victim}_{args.port}{suffix}.csv", index=False)
     print(res.groupby("counter")[["violations", "min_ratio", "bound"]]
           .agg({"violations": "sum", "min_ratio": "min", "bound": "first"}).to_string())
 
