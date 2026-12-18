@@ -76,7 +76,10 @@ Añadir eventos nunca reduce la evidencia, y el núcleo es monótono, así que "
 lanza una alerta atribuible" es monótono en $r$. Una búsqueda binaria entre $r_{\min}$
 y $r_{\max}$ encuentra entonces la frontera exactamente, hasta la resolución elegida. Si
 incluso $r_{\min}$ genera alerta, la frontera se indica como inferior a $r_{\min}$; si
-$r_{\max}$ pasa desapercibida, como superior a $r_{\max}$.
+$r_{\max}$ pasa desapercibida, como superior a $r_{\max}$. Para el sistema, que alerta cuando lo hace
+cualquiera de sus dos detectores, el paper lee la frontera en la rejilla de ritmos del
+atacante adaptativo, en el punto de operación de 0,5 alarmas por hora: el ritmo más alto
+al que el ataque, enviado tal como se ejecutó, deja callados a los dos detectores.
 
 ## Cómo leer una frontera
 
@@ -105,7 +108,18 @@ atribuible, maximizada sobre:
   flujos partidos, señuelos, puertos de origen nuevos);
 - **mimetismo**: relleno y paquetes insertados hasta que cada flujo de ataque alcanza la
   mediana de paquetes en sentido directo y de bytes por paquete del tráfico benigno de
-  la víctima, solo añadiendo, nunca quitando.
+  la víctima, solo añadiendo, nunca quitando;
+- **reutilización de conexiones**: hasta 20 peticiones por conexión, una tras otra, dentro
+  del límite de cada servicio (SSH 6 intentos, FTP 3); las conexiones abiertas a la vez no
+  se pueden fusionar, así que un DoS lento no gana nada con ella;
+- **ráfagas**: los flujos de cada minuto se envían en sus seis primeros segundos;
+- reutilización y ráfagas juntas;
+- los mismos planes con **peticiones mínimas**: cada petición TCP lleva los menos bytes
+  de carga que permite su servicio (18 en HTTP, 24 en FTP, 500 en SSH). Ningún
+  certificado cubre esto (supuesto A5); se presenta aparte.
+
+El sistema solo calla cuando callan sus dos detectores, a la misma tasa y con el mismo
+plan, y cada detector está en su punto de operación (0,5 alarmas por hora).
 
 Las tasas se recorren en una rejilla geométrica, sin suponer monotonía en la tasa: al
 atacante le basta con una tasa silenciosa, y los detectores sin estructura monótona no
@@ -115,6 +129,35 @@ en los detectores certificados se presenta además la frontera certificada. El m
 procedimiento se aplica a los detectores de comparación (un núcleo sin restricciones,
 umbrales de tasa, KitNET), lo que convierte la comparación en una de daño bajo el mismo
 atacante.
+
+## El atacante por consultas
+
+El atacante adaptativo prueba una lista de planes que escribió el defensor. Un atacante
+real no se limita a esa lista, así que Proteus se evalúa también contra uno que *busca*
+(`proteus.evaluation.query_attack`).
+
+- **Qué sabe.** Nada del detector: ni el modelo, ni los umbrales, ni qué mide.
+- **Qué controla.** La forma de su propio tráfico (relleno, paquetes insertados,
+  partición de flujos, señuelos, puertos de origen, peticiones por conexión, ráfagas, peticiones mínimas
+  y, como opción costosa, el número de orígenes) y su ritmo.
+- **Qué observa.** Un bit por intento: si alguno de sus flujos fue alertado.
+
+Busca el ritmo más alto que pase, porque el ritmo es el daño. Primero tantea por
+bisección el ritmo del ataque sin disfraz. Después cambia uno o dos parámetros de su
+mejor forma y prueba el resultado un escalón por encima de su mejor ritmo. Si el intento
+es alertado, descarta el cambio y le ha costado una consulta. Si pasa, la forma nueva es
+mejor, y sube su ritmo hasta que vuelve a ser alertado. La búsqueda continúa desde la
+mejor forma encontrada hasta agotar el presupuesto de consultas.
+
+<div class="qa"></div>
+
+Cada ritmo que reporta está respaldado por un intento que pasó de verdad, así que es una
+cota inferior del daño que un detector deja pasar: con más consultas, o una búsqueda más
+lista, podría ser mayor. El objetivo puede ser un detector o una unión de detectores,
+que solo calla cuando callan todos sus miembros. La búsqueda no rompe el certificado. Lo
+que encuentra, cuando encuentra algo, es lo que el certificado no cubre: llevar muchas
+peticiones en una misma conexión; por eso el sistema desplegado incluye subnúcleos
+ajustados solo con evidencia que la reutilización de conexiones no puede bajar.
 
 ## Envenenamiento de la línea base
 

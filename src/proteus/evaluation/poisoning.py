@@ -35,24 +35,35 @@ from proteus.evaluation.frontier_exp import (
 BELOW = 0.95  # poisoning rate as a fraction of the current frontier (stays alert-free)
 
 
+_BUDGET_CACHE: dict = {}  # candidate flows of every day (h1.budget_threshold)
+
+
 def combined(models: dict, name: str):
     """``a+b``: maximum of already fitted monotone models (``MaxCore``, still monotone),
     e.g. the fast core plus the raw-count core, which bounds poisoning. ``a|b``: the
     same after calibrating each part on local benign traffic (``CalibratedMax``, needs
-    ``fit`` on benign flows). ``name-K``: a fitted maximum without its sub-core K
-    (ablation)."""
+    ``fit`` on benign flows). ``a&b``: one calibrated maximum over every sub-core of
+    the maxima ``a`` and ``b``. ``name-K``: a fitted maximum without its sub-core K
+    (ablation); suffixes chain from left to right, each index counted in what the
+    previous ones left (``proteus_cert_r-2-1``: without the pair and the source
+    sub-cores, destination evidence only)."""
     if name not in models and "-" in name and name.rsplit("-", 1)[1].isdigit():
         # Ablation: a fitted maximum without one of its sub-cores ("proteus-2").
         base, k = name.rsplit("-", 1)
-        cols, m = models[base]
+        cols, m = combined(models, base)
         keep = [(list(np.asarray(cols)[idx]), part) for j, (idx, part) in enumerate(m.parts)
                 if j != int(k)]
         new_cols = list(dict.fromkeys(c for cs, _ in keep for c in cs))
         return new_cols, type(m)(new_cols, keep)
-    sep = "|" if "|" in name else "+" if "+" in name else None
+    sep = "&" if "&" in name else "|" if "|" in name else "+" if "+" in name else None
     if sep is None:
         return models[name]
     parts = [models[n] for n in name.split(sep)]
+    if sep == "&":
+        # One detector out of several maxima: every sub-core of every member, each
+        # calibrated on local benign traffic, under a single threshold (instead of a
+        # union of detectors, each with its own threshold and its own false alarms).
+        parts = [(list(np.asarray(cs)[idx]), sub) for cs, m in parts for idx, sub in m.parts]
     cols = list(dict.fromkeys(c for cs, _ in parts for c in cs))
     return cols, (MaxCore if sep == "+" else CalibratedMax)(cols, parts)
 
@@ -107,6 +118,9 @@ def main() -> None:
     ap.add_argument("--model", default="core_mono_dst_x",
                     help="a model of the run, or a+b for the maximum of several")
     ap.add_argument("--fpr", type=float, default=1e-3)
+    ap.add_argument("--alarm-budget", type=float, default=None,
+                    help="threshold at this many alarms per alerted entity and hour (the "
+                         "operating point) instead of at --fpr")
     ap.add_argument("--rounds", type=int, default=8)
     ap.add_argument("--caps", nargs="+", default=["none", "0.25"],
                     help="baseline growth caps per refresh (log1p units), 'none' = uncapped")
@@ -138,7 +152,13 @@ def main() -> None:
         base0 = baselines.for_day(day)
         if getattr(model, "local", False):  # calibrated per day on the other days' benign
             model.fit(local_benign(args.test, day, cols, rng))
-        thr = local_threshold(args.test, day, model, cols, args.fpr, rng)
+        if args.alarm_budget is None:
+            thr = local_threshold(args.test, day, model, cols, args.fpr, rng)
+        else:  # on the scale the frontier compares with (predict_proba)
+            thr = h1.budget_threshold(args.test, day, cols, model,
+                                      args.alarm_budget,
+                                      lambda X, m=model: m.predict_proba(X)[:, 1],
+                                      cache=_BUDGET_CACHE, key=f"{args.test}:{args.model}")
         for attack, sc, A in scenarios(flows, present):
             span = max((A["t_end"].max() - A["t_start"].min()).total_seconds(), 1.0)
             t0 = sc.start
@@ -169,7 +189,8 @@ def main() -> None:
                     levels = po.entity_levels(traffic, bcols, keys, t0, t1)
                     base = po.raise_baseline(base, levels, cap)
     out = pd.DataFrame(rows)
-    out.to_csv(args.run / f"poisoning_{args.model.replace('+', '_max_')}_{args.fpr:g}.csv",
+    label = f"{args.fpr:g}" if args.alarm_budget is None else f"b{args.alarm_budget:g}"
+    out.to_csv(args.run / f"poisoning_{args.model.replace('+', '_max_')}_{label}.csv",
                index=False)
     piv = out.pivot_table(index=["day", "attack", "cap"], columns="round",
                           values="flows_per_h").round(0)

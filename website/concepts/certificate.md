@@ -93,8 +93,8 @@ datasets:
 
 At ten seconds the slack wipes out any evidence, so short scales cannot support a
 certificate. From ten minutes on, the slack is a modest shift. This is why
-**Proteus-cert** keeps only the scales of 600 s and more, while **Proteus** keeps all of
-them for speed (see [Monotone core](monotone-core.md#proteus-and-proteus-cert)).
+**Proteus-cert** keeps only the scales of 600 s and more, while **Proteus-fast** keeps
+all of them for speed (see [Monotone core](monotone-core.md#proteus-fast-and-proteus-cert)).
 
 The defender controls $\Delta$: lowering the exporter's active timeout shrinks the slack
 at every scale.
@@ -132,26 +132,35 @@ The factor $c$ is an assumption about the protocol: a connection adds about four
 packets of handshake and teardown, so $c = 5$ holds when every request carries at least
 one forward packet of its own. An alert that survives this second worst case is
 certified against free operations combined with any connection reuse, under that
-assumption.
+assumption and as long as each request keeps its payload. The attacker controls that
+second condition: smaller requests (or HTTP/2 and HTTP/3, which compress headers) lower
+the payload bytes, so they are not covered and their effect is measured instead.
 
 ## Assumptions
 
 The certificate holds when:
 
-1. **Bounded accounting delay.** Every packet is accounted in a flow record whose event
-   time is at most $\Delta$ after the packet was sent. This holds for NetFlow/IPFIX
+1. **(A1) Bounded accounting.** Every packet is accounted in a flow record of its
+   connection, with the same initiator, whose event time is at most $\Delta$ after the
+   packet was sent. This holds for NetFlow/IPFIX
    exporters with an active timeout; it does not hold for loggers that emit a long
    connection only when it ends, such as Zeek's `conn.log`.
-2. **Free operations keep the attack.** They keep every packet of the trace with its
-   send time, addresses, destination port and protocol, and only add weight or packets.
-3. **No merging.** They do not merge the records of different connections. Merging is
+2. **(A2) Free operations only add.** They keep every packet of the trace with its
+   send time (bursts re-time packets: a shift of up to $d$ would need the
+   slack $(2\Delta + d)/\tau$, which the check as run does not use; checked apart, a shift of up to 60 s leaves every certified alert in place and 300 s loses one of 24 campaigns), addresses, destination port and protocol, and only add weight or packets.
+3. **(A3) No merging.** They do not merge the records of different connections. Merging is
    connection reuse, treated as a separate worst case.
-4. **Target-side answers.** The victim resets, or leaves unanswered, the attacker's
+4. **(A4) Unchanged responder.** The victim resets, or leaves unanswered, the attacker's
    flows in the variant whenever it did in the original. This holds when the missing
    answer comes from the target (an absent host, a closed or filtered port), as in
    scans. An attacker who can draw answers by choosing its requests can lower reset and
-   unanswered counts, and an alert that rests only on them is not certified against
+   unanswered counts, including the unanswered destinations of a source that
+   Proteus-cert uses, and an alert that rests only on them is not certified against
    that choice.
+
+The reuse certificate replaces (A2) and (A3) by **(A5) Same requests**: the requests
+carried in a reused connection keep their payload. An attacker that shrinks its requests
+is measured as an attack with minimal requests, not certified.
 
 ## What the certificate does not cover
 
@@ -165,6 +174,10 @@ The certificate holds when:
 
 The certificate is about evidence and the model. It says nothing about whether the
 threshold is well chosen; that is a matter of the false-alarm budget of the network.
+Nor does it cover the calibration sample: the calibrated maximum and its threshold are
+fitted on a sample of local benign flows, and in the evaluation one draw left the Hulk
+flood unalerted up to 91k flows per hour where four other draws alerted it from 28k.
+The certificate holds for the detector as calibrated, not for every draw.
 
 !!! note "Checking it empirically"
     The bound is proved, but its premises are easy to get wrong in code (a feature

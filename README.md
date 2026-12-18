@@ -5,7 +5,7 @@
 <h1 align="center">Proteus</h1>
 
 <p align="center">
-  <b>Certified network intrusion detection from conserved traffic evidence</b>
+  <b>Monotone network intrusion detection on conserved traffic evidence, with certified alerts</b>
 </p>
 
 <p align="center">
@@ -25,7 +25,7 @@
 </p>
 
 <p align="center">
-  <a href="https://antoniopaya22.github.io/proteus/"><img src="website/assets/screenshot-home.png" alt="Proteus website: evasion only adds evidence" width="860"></a>
+  <a href="https://antoniopaya22.github.io/proteus/"><img src="website/assets/screenshot-home.png" alt="Proteus website: intrusion alerts certified against additive manipulation of network traffic" width="860"></a>
 </p>
 
 ---
@@ -34,9 +34,13 @@ Successor of [Apollon](https://doi.org/10.1016/j.cose.2023.103546): network intr
 detection that is robust to adversarial evasion. Instead of hiding which model answers,
 Proteus detects on **conserved evidence**: per-entity counters that the attacker's free
 operations (padding, inserted packets, split connections, decoys, new source ports) can
-only increase. A **monotone core** scores that evidence, so every alert is **certified**
-against any combination of those operations with a single extra model evaluation, and
-what is left to the attacker, going slower, is measured as the **harm frontier**.
+only increase. A **monotone core** scores that evidence, so additive manipulation cannot lower its
+score, and an alert that survives a slack set by the flow exporter is **certified**,
+under stated assumptions about the exporter, against any combination of those
+operations with a single extra model evaluation. The certificate is narrow (in the
+paper it covers alerts in 10 of 24 volumetric campaigns and scans at the alarm budget,
+and none on the captures with real backgrounds); what is left to the attacker, going slower, from more sources or with
+smaller requests, is measured as the **harm frontier**.
 
 The paper is in preparation. Full documentation, in English and Spanish, at
 **https://antoniopaya22.github.io/proteus/**.
@@ -46,13 +50,39 @@ The paper is in preparation. Full documentation, in English and Spanish, at
 Python ≥ 3.11 (the experiments used 3.12.3).
 
 ```sh
-uv venv && uv pip install -e ".[dev]"            # core and tests
-uv pip install -e ".[attacks,packets]"            # ART (attacks on the shell) and dpkt (pcap)
-uv run pytest                                     # about 120 tests, under a minute
+uv sync --frozen --extra dev --extra attacks --extra packets   # exact versions of the paper (uv.lock)
+uv run pytest                                     # about 290 tests, five minutes
 ```
 
+Without the lockfile: `uv venv && uv pip install -e ".[dev,attacks,packets]"` (ART is only needed for
+the attacks on the per-flow shell, dpkt and NFStream for packet captures).
+
 Versions used for the paper: numpy 2.5.4, pandas 3.1.1, scikit-learn 1.9.1, scipy
-1.18.1, numba 0.68.1, pyarrow 26.0.1, adversarial-robustness-toolbox 1.20.1, dpkt 1.9.8.
+1.18.1, numba 0.68.1, pyarrow 26.0.1, adversarial-robustness-toolbox 1.20.1, dpkt 1.9.8, nfstream 6.6.0.
+
+## Try it on synthetic evidence
+
+No dataset needed. After installing, run:
+
+```sh
+python examples/certificate.py
+```
+
+```text
+threshold 0.496, alerts on 100.0% of the attack flows
+scales 10 s 600 s 3600 s    slack [24.     0.4    0.067]  alerts 100.0%  certified  98.0%
+scales 600 s 3600 s         slack [0.4   0.067]  alerts 100.0%  certified  99.3%
+```
+
+Output from a clean `python:3.12-slim` container (Python 3.12.16, commit `4b3db53`), in under two seconds; seeds are
+fixed. The example trains a monotone core on synthetic per-destination counters, sets a threshold on benign traffic
+at a false positive rate of 10⁻³ and checks which alerts survive the slack 2Δ/τ for an exporter timeout Δ = 120 s.
+
+What it shows: how the certificate works and why longer time scales leave a smaller slack.
+What it does **not** show: how often alerts are certified on real traffic. The synthetic attacks here are far from
+benign traffic, so almost every alert is certified. In the paper the certificate covers alerts in 10 of 24
+volumetric campaigns and scans at the alarm budget, and none on the captures with real backgrounds. The guarantee also holds only under
+the stated assumptions about the exporter; see [Concepts](https://antoniopaya22.github.io/proteus/concepts/).
 
 ## Command line
 
@@ -73,11 +103,11 @@ Datasets are not versioned. How to download and convert them is in
 
 | Dataset | Use | Source |
 |---|---|---|
-| Corrected CIC-IDS2017 and CSE-CIC-IDS2018 (Liu et al., CNS 2022) | detection across networks, frontiers, attacks | [distrinet](https://intrusion-detection.distrinet-research.be/CNS2022/Datasets/) |
-| CIC-IDS2017 Friday pcap | checking the certificate on packets | CIC (download form) |
+| Corrected CIC-IDS-2017 and CSE-CIC-IDS-2018 (Liu et al., CNS 2022) | detection across networks, frontiers, attacks | [distrinet](https://intrusion-detection.distrinet-research.be/CNS2022/Datasets/) |
+| CIC-IDS-2017 Friday pcap | checking the certificate on packets | CIC (download form) |
 | CTU-13 | real traffic with an unlabelled background | Stratosphere Lab (CTU) |
-| UNSW-NB15 | attackers from a traffic generator | UNSW Canberra (official) |
-| UGR'16, CIC-DDoS2019, CTU-SME-11 | in progress | see `data/README.md` |
+| UGR'16 | real ISP traffic with injected attacks | see `data/README.md` |
+| CIC-DDoS-2019 | a check of detection on reflection and SYN floods | see `data/README.md` |
 
 ## Reproducing the experiments
 
@@ -94,7 +124,7 @@ bash scripts/reproduce.sh all         # everything, in order
 Every stage, with what it produces and its memory and time needs, is described in the
 [reproduction guide](https://antoniopaya22.github.io/proteus/guide/reproduce/).
 Experiments ran on an AWS c6a.4xlarge (16 vCPU, 32 GB RAM, no GPU); runs that evaluate
-on CSE-CIC-IDS2018 reach 16–18 GB, so do not launch two at once on 32 GB.
+on CSE-CIC-IDS-2018 reach 16–18 GB, so do not launch two at once on 32 GB.
 
 **Determinism.** Fixed seeds; thresholds are calibrated only on benign traffic of the
 test network (other days), without attack labels.
@@ -107,7 +137,7 @@ Proteus-cert), `PROTEUS_TIMER_S` (re-scoring period δ in the certificate slack)
 
 | Folder | Content |
 |---|---|
-| `src/proteus/datasets` | Readers and conversion to Parquet (CIC, CTU-13, UNSW-NB15, UGR'16, CIC-DDoS2019, CTU-SME-11) |
+| `src/proteus/datasets` | Readers and conversion to Parquet (CIC, CTU-13, UNSW-NB15, UGR'16, CIC-DDoS-2019, CTU-SME-11) |
 | `src/proteus/evidence` | Decayed per-entity counters and per-entity baselines |
 | `src/proteus/core` | Monotonicity, certificate, calibrated maximum, frontier, explanations, rules, poisoning |
 | `src/proteus/packets` | pcap reading, flow exporter and free operations on packets |
@@ -119,13 +149,14 @@ Proteus-cert), `PROTEUS_TIMER_S` (re-scoring period δ in the certificate slack)
 | `examples/` | Runnable examples (no dataset needed) |
 | `scripts/` | `reproduce.sh` and `paper_tables.sh` |
 | `website/` | Documentation website (MkDocs Material, English and Spanish) |
-| `docs/` | Research notes (Spanish): analysis of Apollon, related work, design, plan and results log |
+| `docs/` | Research notes (Spanish): related work, design, plan and results log |
 | `experiments/outputs/` | Results (CSV/JSON), not versioned |
 
 ## Citation
 
-> A. Payá González, S. Arroni del Riego. Proteus: Certified Network Intrusion Detection
-> from Conserved Traffic Evidence. Manuscript in preparation, 2026 (provisional title).
+> A. Payá González, S. Arroni del Riego. Proteus: Monotone Network Intrusion Detection
+> with Alerts Certified against Additive Traffic Manipulation. Manuscript in preparation,
+> 2026.
 
 ## Contributing
 

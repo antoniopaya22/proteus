@@ -3,12 +3,12 @@
 Proteus se describe en un manuscrito en preparación. El título es provisional y la
 referencia se actualizará cuando se publique el manuscrito. Hasta entonces, cítalo así:
 
-> A. Payá González, S. Arroni del Riego. *Proteus: Certified Network Intrusion Detection
-> from Conserved Traffic Evidence*. Manuscrito en preparación, 2026.
+> A. Payá González, S. Arroni del Riego. *Proteus: Monotone Network Intrusion Detection with
+> Alerts Certified against Additive Traffic Manipulation*. Manuscrito en preparación, 2026.
 
 ```bibtex
 @unpublished{paya2026proteus,
-  title  = {Proteus: Certified Network Intrusion Detection from Conserved Traffic Evidence},
+  title  = {Proteus: Monotone Network Intrusion Detection with Alerts Certified against Additive Traffic Manipulation},
   author = {Pay{\'a} Gonz{\'a}lez, Antonio and Arroni del Riego, Sergio},
   year   = {2026},
   note   = {Manuscript in preparation}
@@ -44,6 +44,6 @@ también:
 ## Datasets
 
 Los experimentos usan datasets públicos, cada uno con sus propios requisitos de cita.
-Cita los datasets que utilices, incluidas las versiones corregidas de CIC-IDS2017 y
-CSE-CIC-IDS2018 de Liu et al. (CNS 2022). Las fuentes se enumeran en
+Cita los datasets que utilices, incluidas las versiones corregidas de CIC-IDS-2017 y
+CSE-CIC-IDS-2018 de Liu et al. (CNS 2022). Las fuentes se enumeran en
 [Datasets](../guide/datasets.md).
