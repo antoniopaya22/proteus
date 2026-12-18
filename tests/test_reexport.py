@@ -61,7 +61,7 @@ def test_attack_wins_over_attempted_and_benign_on_a_split_record():
 
 
 def test_best_offset_finds_the_clock_shift():
-    rows = [("1.1.1.%d" % i, 4000 + i, "2.2.2.2", 80, 20 * i, 20 * i + 5) for i in range(40)]
+    rows = [(f"1.1.1.{i}", 4000 + i, "2.2.2.2", 80, 20 * i, 20 * i + 5) for i in range(40)]
     c = cic(rows, [HULK] * 40)
     shifted = flows([(r[0], r[1], r[2], r[3], r[4] + 3 * 3600, r[5] + 3 * 3600) for r in rows])
     off, share = best_offset(shifted, c, candidates_h=range(-5, 6), sample=40)
