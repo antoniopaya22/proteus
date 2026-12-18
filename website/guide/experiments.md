@@ -24,6 +24,9 @@ The table summarises the modules; each one is described below.
 | [`frontier_exp`](#frontier_exp) | Harm frontier per attack type (destination side) |
 | [`frontier_scan`](#frontier_scan) | Harm frontier of horizontal scans (source side) |
 | [`adaptive`](#adaptive) | Damage under an adaptive attacker (rate, free operations, mimicry) |
+| [`query_attack`](#query_attack) | Damage under an attacker that searches with hard-label queries |
+| [`unions`](#unions) | Any union of detectors, from their per-flow alerts |
+| [`window_fidelity`](#window_fidelity) | Pilot: a window-fidelity detector as the uncertified complement |
 | [`poisoning`](#poisoning) | Baseline poisoning and growth of benign baselines |
 | [`packet_check`](#packet_check) | Check of the certificate on real packets |
 | [`smoothing`](#smoothing) | Whether a budget certificate (randomised smoothing) covers free operations |
@@ -51,6 +54,7 @@ PROTEUS_EVIDENCE=v3 python -m proteus.evaluation.h1 \
 |---|---|
 | `--train`, `--test` | Training and test datasets (required) |
 | `--models` | Detectors to train and evaluate (default: all) |
+| `--export-alerts` | Also write the alert of every flow per detector (`alerts/<day>.npz`), for `unions` and `window_fidelity` |
 | `--reuse RUN` | Evaluate the fitted models of an earlier run instead of training; `--models` may then name maxima such as `a+b` |
 | `--tag` | Suffix of the output directory |
 | `--baseline {loo,prior}` | Reference days of the baselines: leave one day out, or previous days only |
@@ -175,11 +179,17 @@ benign traffic. Its damage is the highest rate at which no attacker flow raises 
 attributable alert. Rates are scanned on a geometric grid, without assuming monotonicity
 in the rate, so detectors without guarantees are evaluated fairly.
 
+Besides the free operations it tries structured plans: connection reuse, bursts, both,
+the same with *minimal requests* (as few payload bytes as the service allows: free for
+the attacker, but it lowers evidence, so no certificate covers it and it is reported
+apart) and the same spread over 100 sources (reported apart as well).
+
 ```bash
 PROTEUS_EVIDENCE=v3 python -m proteus.evaluation.adaptive \
-    --run experiments/outputs/h1/csecicids2018__cicids2017__loo_labels__v3 \
-    --test cicids2017 --models proteus proteus_cert core_free_dst_b \
-    --local rate_rules_local kitnet_local --certify proteus_cert --grid 20
+    --run experiments/outputs/h1/csecicids2018__cicids2017__loo_labels__r2 \
+    --test cicids2017 --models proteus proteus_cert_r proteus_free \
+    --local rate_rules_local kitnet_local --certify proteus_cert_r \
+    --alarm-budget 0.5 --grid 30
 ```
 
 | Option | Meaning |
@@ -188,11 +198,88 @@ PROTEUS_EVIDENCE=v3 python -m proteus.evaluation.adaptive \
 | `--extra-runs` | More runs of the same direction to take models from |
 | `--local` | Unsupervised detectors fitted per day on local benign traffic |
 | `--certify` | Detectors for which the certified frontier is also reported |
+| `--fpr`, `--alarm-budget` | Operating point: a local false-positive rate, or thresholds at that many alarms per hour (the output files are then named `b<budget>`) |
 | `--variants` | Random free-operation variants per rate |
 | `--grid`, `--rmin`, `--rmax` | Geometric grid of rates |
 | `--attacks` | Restrict to some attack types |
 
-Outputs: `adaptive_<fpr>.csv` and `adaptive_ladder_<fpr>.csv` in the run directory.
+Outputs: `adaptive_<fpr>.csv` (columns for the free plans, for those with minimal
+requests and for those that spread) and `adaptive_ladder_<fpr>.csv` in the run directory.
+
+## `query_attack`
+
+A black-box attacker that searches the shape and the rate of its traffic and observes
+only whether it was alerted (see [Harm frontier](../concepts/harm-frontier.md#the-query-attacker)).
+
+```bash
+PROTEUS_EVIDENCE=v3 python -m proteus.evaluation.query_attack \
+    --run experiments/outputs/h1/csecicids2018__cicids2017__loo_labels__r2 \
+    --test cicids2017 --targets proteus proteus_cert_r rate_rules_local \
+    --union pcr=proteus,proteus_cert_r --alarm-budget 0.5 --budget 150 --shrink --costly
+```
+
+Options: `--targets` (detectors), `--union NAME=A,B` (a target that is quiet only when
+every member is), `--budget` (queries per target and scenario), `--grid`, `--rmin`,
+`--rmax`, `--shrink` (one more search that may send minimal requests), `--costly` (one
+more that may spread over sources), `--alarm-budget` (thresholds at that many alarms per
+hour instead of `--fpr`), `--informed` (an attacker that knows the detectors and their
+thresholds, reads the margin of each query to the threshold and descends on it over the
+shapes), `--attacks`, `--days`, `--seed`, `--tag`. After the searches of
+a scenario, the shapes found against each target are replayed against the others. Results: `query_attack_<fpr>.csv` and
+`query_attack_trace_<fpr>.csv` in the run directory.
+
+## `injection`
+
+Every attack of a test day against many real victims. The benchmarks have one victim
+per attack, almost idle; here each attack (its real flow shapes) is aimed in turn at
+`--victims` services of the same day that no attack touches, chosen to span the range
+of benign load on the attacked port (for scans, hosts on any port), over each victim's
+own traffic. For every (victim, attack) pair and detector it reports the highest rate at
+which the attack raises no alert of its own: plain, with the attacker's plans, with
+minimal requests (apart) and, for `--certify` detectors, the certified rate.
+
+```bash
+PROTEUS_EVIDENCE=v3 python -m proteus.evaluation.injection \
+    --run experiments/outputs/h1/csecicids2018__cicids2017__loo_labels__r2 \
+    --test cicids2017 --models proteus proteus_cert_r --local rate_rules_local \
+    --certify proteus_cert_r --alarm-budget 0.5 --victims 16
+```
+
+Options: `--plans` (default plain, reuse, reuse+pulse, shrink, shrink+reuse), `--window`
+(attack duration), `--grid`, `--rmin`, `--rmax`, `--max-flows`, `--fpr` or
+`--alarm-budget`, `--attacks`, `--days`, `--seed`, `--tag`. Results:
+`injection_<threshold>.csv` (one row per victim, attack and detector) and
+`injection_ladder_<threshold>.csv` in the run directory.
+
+## `unions`
+
+Evaluates candidate systems without scoring anything again. `h1 --export-alerts`
+writes, per test day, the alert of every flow for each detector at each threshold; a
+union alerts on a flow when any of its members does.
+
+```bash
+python -m proteus.evaluation.unions --test cicids2017 \
+    --alerts experiments/outputs/h1/<run with alerts> \
+    --union sys=proteus,proteus_cert_r \
+    --out experiments/outputs/h1/<run>_unions
+```
+
+It writes `campaigns.csv`, `summary.csv` and `false_alarms.csv` in the format of `h1`.
+
+## `window_fidelity`
+
+A pilot of an uncertified complement of the core. The flows of an entity in its last
+window are compared, as a table, with the benign traffic of the same network on other
+days; a window that is distributed unlike benign traffic raises an alert. Thresholds
+come from benign windows only.
+
+```bash
+python -m proteus.evaluation.window_fidelity --test cicids2017 --window 300 \
+    --with-alerts experiments/outputs/h1/<run with alerts> \
+    --out experiments/outputs/h1/<run>_wf
+```
+
+With `--with-alerts` it is also evaluated in union with the detectors of that run.
 
 ## `poisoning`
 
@@ -332,19 +419,24 @@ Options: `--h1` (run directories; the first wins for a repeated model), `--adapt
 
 Writes the LaTeX tables of the manuscript, and CSV data for the figures, from the
 outputs above. The first argument selects the table: `h1`, `summary`, `ablation`,
-`frontier`, `frontier_system` or `adaptive`.
+`frontier`, `frontier_system`, `adaptive`, `query`, `curves`, `budgets` (every threshold
+evaluated) or `intervals` (Wilson and bootstrap intervals at an alarm budget). `--set
+paper` selects the columns of the manuscript: the system, its two detectors and the
+detectors it is compared with.
 
 ```bash
-python -m proteus.evaluation.tables h1 --set v3 --fpr 1e-3 \
-    --runs experiments/outputs/h1/csecicids2018__cicids2017__loo_labels__v3 \
-           experiments/outputs/h1/cicids2017__csecicids2018__loo_labels__v3 \
-    --out experiments/outputs/paper_tables/h1_v3_1e-3.tex
+python -m proteus.evaluation.tables h1 --set paper --fpr 1e-3 \
+    --runs experiments/outputs/h1/csecicids2018__cicids2017__loo_labels__r2c \
+           experiments/outputs/h1/cicids2017__csecicids2018__loo_labels__r2c \
+    --extra experiments/outputs/h1/csecicids2018__cicids2017__loo_labels__r2_kitnet \
+            experiments/outputs/h1/csecicids2018__cicids2017__loo_labels__r2_apollon \
+    --out experiments/outputs/paper_tables/h1_r2_1e-3.tex
 ```
 
 | Option | Meaning |
 |---|---|
 | `--runs`, `--extra` | Run directories; `--extra` adds detectors for the same direction |
-| `--csv` | Frontier or adaptive CSV files |
+| `--csv` | Frontier, adaptive or query-attack CSV files |
 | `--data-out` | CSV with the data of the corresponding figure |
 | `--detectors`, `--set` | Detector columns |
 | `--base` | Full model of an ablation table |

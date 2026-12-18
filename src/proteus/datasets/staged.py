@@ -12,7 +12,7 @@ attack flows (``attack_rate``). Counters always use every flow.
 from __future__ import annotations
 
 import json
-from collections import deque
+from itertools import pairwise
 from pathlib import Path
 
 import numpy as np
@@ -41,53 +41,118 @@ def _window_start(day: str, name: str) -> pd.Timestamp:
     return pd.Timestamp(f"{day} {hh}:{mm}:00")
 
 
+def features_kept(df: pd.DataFrame, keep: np.ndarray, warmup_s: float,
+                  dense_rows: int = 3_000_000, sub_s: float = 600.0
+                  ) -> tuple[pd.DataFrame, list | None]:
+    """Features of the rows of ``df`` (sorted by ``t_end``) where ``keep`` is true.
+
+    A window with more than ``dense_rows`` flows (CIC-DDoS-2019 has an hour of 14.5 M)
+    does not fit in memory at once: it is cut in ``sub_s`` sub-windows, each with a
+    warm-up of at most ``sub_s``, and only sub-windows with kept flows are computed.
+    Dropping older events can only lower counters (see ``proteus.evidence.chunked``).
+    """
+    if len(df) <= dense_rows:
+        feats, specs = build(df, DEFAULT_TAUS)
+        return feats.loc[keep].reset_index(drop=True), specs
+    t = df["t_end"]
+    step = pd.Timedelta(seconds=sub_s)
+    warm = pd.Timedelta(seconds=min(warmup_s, sub_s))
+    start, end = t.min().floor("s"), t.max()
+    parts, specs = [], None
+    while start <= end:
+        hi = start + step
+        lo_i, a_i, hi_i = (int(t.searchsorted(x, side="left")) for x in (start - warm, start, hi))
+        k = keep[a_i:hi_i]
+        if k.any():
+            f, specs = build(df.iloc[lo_i:hi_i], DEFAULT_TAUS)
+            parts.append(f.iloc[a_i - lo_i:].reset_index(drop=True)[k])
+        start = hi
+    feats = (pd.concat(parts, ignore_index=True) if parts
+             else pd.DataFrame(index=pd.RangeIndex(0)))
+    return feats, specs
+
+
+def _rows(files: list[Path]) -> int:
+    import pyarrow.parquet as pq
+
+    return sum(pq.ParquetFile(f).metadata.num_rows for f in files)
+
+
 def process(stage_dir: Path, out_dir: Path, dataset: str, attack_rate: float = 0.02,
-            warmup_s: float = 1800.0, salt: int = 0, label=None,
-            key: list[str] | None = None) -> list[dict]:
+            warmup_s: float | None = None, salt: int = 0, label=None,
+            key: list[str] | None = None, dense_rows: int = 2_000_000,
+            horizon_s: float | None = None) -> list[dict]:
     """``label(df) -> (attack, family)`` relabels raw flows; ``None`` keeps the staged
-    ``attack``/``family``/``is_attack`` columns."""
+    ``attack``/``family``/``is_attack`` columns.
+
+    Windows are read from disk one at a time, in time order, and the counter state is
+    carried from one to the next (``proteus.evidence.stream``), so every time scale is
+    exact up to the pruning bound and no warm-up is needed (``warmup_s`` is ignored). A
+    window with more than ``dense_rows`` flows is read in slices of about that many
+    flows, cut at row quantiles of its ``t_end`` (CIC-DDoS-2019 has hours of up to
+    23.5 M flows, in bursts)."""
+    import pyarrow as pa
+    import pyarrow.dataset as pads
+
+    from proteus.evidence.stream import StreamingEvidence
+
     key = key or KEY
     ev_dir = out_dir / "evidence"
     ev_dir.mkdir(parents=True, exist_ok=True)
     windows = sorted((d.name, w) for d in stage_dir.iterdir() if d.is_dir()
                      for w in d.iterdir() if w.is_dir())
+    stream = StreamingEvidence(horizon_s=horizon_s)
     stats, specs, parts = [], None, []
-    prev: deque[tuple[pd.Timestamp, pd.DataFrame]] = deque()
     current_day = None
     for day, wdir in windows:
         if current_day is not None and day != current_day and parts:
             _flush(dataset, current_day, parts, out_dir, ev_dir)
             parts = []
         current_day = day
-        start = _window_start(day, wdir.name)
-        cur = pd.concat([pd.read_parquet(f) for f in sorted(wdir.glob("*.parquet"))],
-                        ignore_index=True)
-        lo = start - pd.Timedelta(seconds=warmup_s)
-        while prev and prev[0][1]["t_end"].max() < lo:
-            prev.popleft()
-        warm = [d[d["t_end"] >= lo] for _, d in prev]
-        df = pd.concat([*warm, cur], ignore_index=True) if warm else cur
-        df = df.drop_duplicates(subset=key).sort_values("t_end", kind="stable")
-        df = df.reset_index(drop=True)
-        if label is not None:
-            attack, family = label(df)
-            df["attack"], df["family"] = attack, family
-            df["is_attack"] = family != "benign"
-            df["attempted"] = False
-        df["dataset"], df["day"] = dataset, day
-        feats, specs = build(df, DEFAULT_TAUS)
-        own = (df["t_end"] >= start).to_numpy()
-        h = pd.util.hash_pandas_object(df[key], index=False).to_numpy()
-        u = ((h ^ np.uint64(salt)) % np.uint64(1_000_000)).astype(np.float64) / 1e6
-        keep = own & (~df["is_attack"].to_numpy() | (u < attack_rate))
-        parts.append(pd.concat([df.loc[keep].reset_index(drop=True),
-                                feats.loc[keep].reset_index(drop=True)], axis=1))
-        stats.append({"day": day, "window": wdir.name, "flows": int(own.sum()),
-                      "attacks": int(df.loc[own, "is_attack"].sum()),
-                      "stored": int(keep.sum())})
+        files = sorted(wdir.glob("*.parquet"))
+        n = _rows(files)
+        ds = pads.dataset([str(f) for f in files], format="parquet")
+        if n <= dense_rows:
+            bounds = [None, None]
+        else:  # slices of at most ~dense_rows flows: attacks come in bursts
+            tt = np.sort(ds.to_table(columns=["t_end"]).column(0).to_numpy())
+            bounds = [None, *sorted({pd.Timestamp(x) for x in tt[dense_rows::dense_rows]}),
+                      None]
+            del tt
+        ttype = ds.schema.field("t_end").type
+        tot = {"flows": 0, "attacks": 0, "stored": 0}
+        for s_lo, e0 in pairwise(bounds):
+            f = None
+            if s_lo is not None:
+                f = pads.field("t_end") >= pa.scalar(s_lo.to_datetime64(), type=ttype)
+            if e0 is not None:
+                g = pads.field("t_end") < pa.scalar(e0.to_datetime64(), type=ttype)
+                f = g if f is None else f & g
+            df = ds.to_table(filter=f).to_pandas()
+            if df.empty:
+                continue
+            df = df.drop_duplicates(subset=key).sort_values("t_end", kind="stable")
+            df = df.reset_index(drop=True)
+            if label is not None:
+                attack, family = label(df)
+                df["attack"], df["family"] = attack, family
+                df["is_attack"] = family != "benign"
+                df["attempted"] = False
+            df["dataset"], df["day"] = dataset, day
+            h = pd.util.hash_pandas_object(df[key], index=False).to_numpy()
+            u = ((h ^ np.uint64(salt)) % np.uint64(1_000_000)).astype(np.float64) / 1e6
+            keep = ~df["is_attack"].to_numpy() | (u < attack_rate)
+            feats, sp = stream.build(df)
+            specs = sp or specs
+            parts.append(pd.concat([df.loc[keep].reset_index(drop=True),
+                                    feats.loc[keep].reset_index(drop=True).astype(np.float32)],
+                                   axis=1))
+            tot["flows"] += len(df)
+            tot["attacks"] += int(df["is_attack"].sum())
+            tot["stored"] += int(keep.sum())
+            del df, feats
+        stats.append({"day": day, "window": wdir.name, **tot, "state": stream.size()})
         print(f"  {stats[-1]}", flush=True)
-        prev.append((start, cur))
-        del df, feats
     if parts:
         _flush(dataset, current_day, parts, out_dir, ev_dir)
     if specs is not None:

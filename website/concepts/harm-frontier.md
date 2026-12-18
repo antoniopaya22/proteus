@@ -26,6 +26,13 @@ There are two frontiers:
 The certified frontier is the one that bounds an informed attacker. It is also what
 covers an attacker limited by its own bandwidth, who pays for padding with rate: the
 combination of a lower rate and free operations is exactly what it measures.
+Both frontiers hold for the attack as replayed: one trace of the campaign, thinned to
+the rate, over ten minutes at that point of the day. Another attack at the same rate is
+another trace, with a frontier of its own. The paper reports the certified frontier of
+Proteus-cert, whose evidence connection reuse with unchanged requests cannot lower, next to
+the damage an adaptive attacker does to it. Bursts and pulses re-time flows, which the certificate as run does not cover;
+checked with the larger slack, moving flows by up to 270 s raises the certified frontier
+by at most one step of the rate grid.
 
 Comparing defences by their frontier compares them by the damage they let through,
 rather than by an evasion rate on a fixed set of adversarial examples.
@@ -72,7 +79,10 @@ Adding events never lowers evidence, and the core is monotone, so "the attack ra
 attributable alert" is monotone in $r$. A binary search between $r_{\min}$ and
 $r_{\max}$ then finds the frontier exactly, up to the chosen resolution. If even
 $r_{\min}$ alerts, the frontier is reported as below $r_{\min}$; if $r_{\max}$ stays
-silent, as above $r_{\max}$.
+silent, as above $r_{\max}$. For the system, which alerts when either of its two
+detectors does, the paper reads the frontier on the grid of rates of the adaptive
+attacker, at the operating point of 0.5 alarms per hour: the highest rate at which the
+attack, sent as it ran, leaves both detectors quiet.
 
 ## How to read a frontier
 
@@ -100,7 +110,18 @@ attributable alert, maximised over:
   decoys, new source ports);
 - **mimicry**: padding and inserted packets until each attack flow reaches the median
   forward packets and bytes per packet of the victim's benign traffic, only adding,
-  never removing.
+  never removing;
+- **connection reuse**: up to 20 requests per connection, one after another, within each
+  service's limit (SSH 6 attempts, FTP 3); connections open at the same time cannot be
+  merged, so a slow denial of service gains nothing from it;
+- **bursts**: each minute's flows sent in its first six seconds;
+- reuse and bursts together;
+- the same plans with **minimal requests**: every TCP request carries the fewest
+  payload bytes its service allows (18 for HTTP, 24 for FTP, 500 for SSH). No
+  certificate covers this (assumption A5); it is reported apart.
+
+The system is quiet only when both of its detectors are, at the same rate and with the
+same plan, and every detector is at its operating point (0.5 alarms per hour).
 
 Rates are scanned on a geometric grid, without assuming monotonicity in the rate: the
 attacker needs only one quiet rate, and detectors without monotone structure need not
@@ -109,6 +130,38 @@ best variant is the plain attack, and for certified detectors the certified fron
 reported as well. The same procedure is applied to the comparison detectors
 (an unconstrained core, rate thresholds, KitNET), which makes the comparison one of
 damage under the same attacker.
+
+## The query attacker
+
+The adaptive attacker tries a list of plans that the defender wrote. A real attacker is
+not limited to that list, so Proteus is also evaluated against one that *searches*
+(`proteus.evaluation.query_attack`).
+
+- **What it knows.** Nothing about the detector: no model, no thresholds, no features.
+- **What it controls.** The shape of its own traffic (padding, inserted packets, split
+  flows, decoys, source ports, requests per connection, bursts, minimal requests and,
+  as a costly option, the number of sources) and its rate.
+- **What it observes.** One bit per attempt: whether any of its flows was alerted.
+
+It wants the highest rate that passes, because rate is damage. It first probes the rate
+of the plain attack by bisection. Then it changes one or two parameters of its best
+shape and tries the result one step above its best rate. If the attempt is alerted,
+the change is dropped at the cost of one query. If it passes, the new shape is better,
+and its rate is pushed up until it is alerted again. The search goes on from the best
+shape found until the query budget is spent.
+
+<div class="qa"></div>
+
+Every rate it reports is backed by an attempt that really passed, so it is a lower
+bound on the damage a detector lets through: with more queries, or a smarter search,
+it could be higher. The target can be one detector or a union of detectors, which is
+quiet only when every member is. The search does not break the certificate. What it
+finds, when it finds something, is what the certificate does not cover: carrying many
+requests in one connection, which is why the deployed system includes sub-cores fitted
+only on evidence that connection reuse cannot lower. Where it beats the certified
+frontier by a wide margin (Hulk in 2017→2018, 91k against 12k flows per hour) the
+reason is the calibration sample of that run, not its shapes: the plain trace passes
+there too, and four other draws of the sample alert it from 28k.
 
 ## Baseline poisoning
 

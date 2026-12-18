@@ -21,10 +21,12 @@ import numpy as np
 import pandas as pd
 from sklearn.ensemble import HistGradientBoostingClassifier
 
+from proteus.baselines.apollon import ApollonFlow
 from proteus.baselines.kitnet import KitNET
 from proteus.baselines.rate_rules import RateRules
-from proteus.core.certify import reuse_worst_case, slack, worst_case_features
+from proteus.core.certify import log_requests, reuse_worst_case, slack, worst_case_features
 from proteus.core.combine import CalibratedMax, MaxCore
+from proteus.core.linear import MonotoneLogistic
 from proteus.core.verify import monotonicity_violations
 from proteus.evidence import baseline as bl
 from proteus.evidence.features import DEFAULT_TAUS, EVIDENCE_VERSION, build
@@ -45,6 +47,22 @@ EXPORT_TIMEOUT_S = 120.0  # CICFlowMeter flow timeout in both datasets (max dura
 TIMER_S = float(os.environ.get("PROTEUS_TIMER_S", "0"))
 CAMPAIGN_GAP_S = 600.0
 REUSE_SAFE = ("fbytes", "n_src", "n_dport", "n_dhost", "n_dsvc", "n_dhost_nr")
+# Evidence that neither smaller requests nor connection reuse can remove: forward packets
+# (a request is at least one; reuse saves at most the factor of ``certify.reuse_worst_case``)
+# and distinct counts. Payload bytes are left out, since an attacker can shrink requests.
+PACKET_SAFE = ("fpkts", "n_src", "n_dport", "n_dhost", "n_dsvc", "n_dhost_nr")
+# Evidence that smaller requests cannot lower and that connection reuse lowers by at
+# most the requests a connection can carry (``certify.log_requests``): connections and
+# distinct counts.
+FLOW_SAFE = ("flows", "n_src", "n_dport", "n_dhost", "n_dsvc", "n_dhost_nr")
+CERT_SUFFIXES = ("@cert", "@certr", "@certk")
+
+
+def base_model(name: str) -> str:
+    """The detector a certified score belongs to."""
+    for s in CERT_SUFFIXES:
+        name = name.removesuffix(s)
+    return name
 
 
 # ---------------------------------------------------------------- data
@@ -54,6 +72,16 @@ def days(ds: str) -> list[Path]:
     paths = list((DATA / ds).glob("*.parquet"))
     start = {p: pd.read_parquet(p, columns=["t_start"])["t_start"].min() for p in paths}
     return sorted(paths, key=start.get)
+
+
+def reference_days(test_days: list[Path], day: Path, mode: str = "loo", warm: int = 0) -> list[Path]:
+    """Days whose clean benign traffic calibrates ``day``: every other test day
+    (``loo``) or only the earlier ones (``prior``, what a deployment has). With ``prior``
+    the first ``warm`` days never calibrate another (with baselines from earlier days the
+    first day has none, so its scores are not those of the later days), and a day left
+    without reference days is a warm-up: it is not evaluated."""
+    i = test_days.index(day)
+    return test_days[warm:i] if mode == "prior" else test_days[:i] + test_days[i + 1:]
 
 
 def evidence(ds: str, day: Path) -> tuple[pd.DataFrame, dict[str, str]]:
@@ -88,8 +116,15 @@ CHUNKED = ("ugr16", "cicddos2019", "ctusme11")
 def _vsuffix(ds: str) -> str:
     if EVIDENCE_VERSION == "v1":
         return ""
-    if ds in CHUNKED:
-        raise ValueError(f"{ds}: evidence {EVIDENCE_VERSION} needs a new conversion")
+    if ds in CHUNKED:  # written by the converter: check it has this version's counters
+        from proteus.evidence.features import taus_for
+
+        specs = DATA / ds / "evidence" / "specs.json"
+        need = {f"dhost__noreply__t{int(max(taus_for()))}"} if EVIDENCE_VERSION == "v3" else {
+            "dhost__noreply__t600"}
+        if not specs.exists() or not need <= set(json.loads(specs.read_text())):
+            raise ValueError(f"{ds}: evidence {EVIDENCE_VERSION} needs a new conversion")
+        return ""
     return f"_{EVIDENCE_VERSION}"
 
 
@@ -397,7 +432,7 @@ def training_set(ds: str, rng: np.random.Generator, cap_attack=50_000, cap_benig
         del ev
         rows = read_rows(cache_parts(ds, day), idx)
         flow = read_rows(day, idx, flow_feature_columns(day)).astype("float32")
-        parts.append(pd.concat([rows, flow.add_prefix("flow__")], axis=1))
+        parts.append(pd.concat([rows, flow.add_prefix("flow__")], axis=1).assign(_day=day.stem))
         print(f"  train {ds}/{day.stem}: {len(idx):,} rows", flush=True)
     return pd.concat(parts, ignore_index=True), specs
 
@@ -406,7 +441,10 @@ def training_set(ds: str, rng: np.random.Generator, cap_attack=50_000, cap_benig
 
 # Unsupervised detectors fitted, for each test day, on clean benign traffic of the
 # other days of the test network (no labels), like the local thresholds.
-LOCAL = {"rate_rules_local": RateRules, "kitnet_local": KitNET}
+LOCAL = {"rate_rules_local": RateRules, "rate_rules_sel": RateRules, "rate_rules_r": RateRules,
+         "rate_rules_cr": RateRules,
+         "kitnet_local": KitNET}
+SEL_K = 10  # features kept by rate_rules_sel
 UNSUPERVISED = (RateRules, KitNET, CalibratedMax)
 
 CST = {"conserved": 1, "response": 1, "baseline": -1}
@@ -420,10 +458,36 @@ def hgb(cst: list[int] | None) -> HistGradientBoostingClassifier:
     )
 
 
+def _cell_weights(keys: pd.DataFrame) -> np.ndarray:
+    """Weights that give every group of the first column the same total, and every cell
+    (all columns) within a group the same share of it."""
+    cell = keys.groupby(list(keys.columns), sort=False, observed=True).ngroup().to_numpy()
+    group = keys.groupby(keys.columns[0], sort=False, observed=True).ngroup().to_numpy()
+    n_cell = np.bincount(cell)[cell].astype(np.float64)
+    cells_per_group = pd.Series(cell).groupby(group).nunique().to_numpy()[group]
+    return 1.0 / (n_cell * cells_per_group)  # each group sums to 1
+
+
 def sample_weights(tr: pd.DataFrame) -> np.ndarray | None:
-    """Training weights for the --balance modes "type" and "type_entity" (None otherwise).
-    Total weight: every attack type the same; benign as much as all attacks."""
+    """Training weights for the --balance modes "type", "type_entity" and "campaign"
+    (None otherwise). "type": every attack type the same total weight, benign as much as
+    all attacks. "campaign": the unit that matters is not the flow but the entity in a
+    window: every campaign (attack type of a day) the same total, every (victim,
+    ten-minute window) within it the same share, so a tool that sends many flows
+    weighs no more than one that sends few; benign traffic likewise by (destination,
+    window) within each day, with as much total weight as all campaigns."""
     mode = BALANCE["mode"]
+    if mode == "campaign":
+        att = tr["is_attack"].to_numpy()
+        win = (pd.to_datetime(tr["t_start"]).astype("int64") // (600 * 10**9)).to_numpy()
+        keys = pd.DataFrame({"g": tr["_day"].astype(str) + "|" + np.where(att, tr["attack"].astype(str), "~benign"),
+                             "dst": tr["dst_ip"].astype(str).to_numpy(), "win": win})
+        w = np.zeros(len(tr))
+        w[att] = _cell_weights(keys[att].reset_index(drop=True))
+        n_campaigns = keys.loc[att, "g"].nunique()
+        wb = _cell_weights(keys[~att].reset_index(drop=True))
+        w[~att] = wb / wb.sum() * n_campaigns
+        return w * (len(tr) / w.sum())
     if mode not in ("type", "type_entity"):
         return None
     att = tr["is_attack"].to_numpy()
@@ -471,6 +535,8 @@ def detectors(specs: dict[str, str], flow_cols: list[str]) -> dict[str, tuple[li
     # unanswered) and packets (handshakes saved) can drop under reuse.
     raw_all = [k for k in specs if not k.endswith(("__b", "__x", "__xp"))]
     reuse_long = [k for k in long_rules if k.split("__")[1] in REUSE_SAFE]
+    reuse_all = [k for k in both if k.split("__")[1] in REUSE_SAFE]
+    reuse_both_long = [k for k in both_long if k.split("__")[1] in REUSE_SAFE]
     return {
         "core_mono_dst": (raw, hgb(cst(raw))),
         # Excess over the entity's own baseline, without the baseline itself: rarity
@@ -490,10 +556,23 @@ def detectors(specs: dict[str, str], flow_cols: list[str]) -> dict[str, tuple[li
         "core_free_dst_b": (with_b, hgb(None)),
         "rate_rules": (rules, RateRules()),
         "rate_rules_local": (rules, RateRules()),
+        # Rate thresholds on the SEL_K features that separate attacks best on the
+        # training network (columns chosen in main(); thresholds stay local).
+        "rate_rules_sel": (rules, RateRules()),
+        # Rate thresholds on the evidence that connection reuse cannot lower (payload
+        # bytes and distinct counts), destination and source side, every time scale.
+        "rate_rules_r": (reuse_all, RateRules()),
+        # Rate thresholds on the evidence of Proteus-cert (payload bytes and distinct
+        # counts, scales of 10 minutes and more, both sides): with rate_rules_local, the
+        # system's two detectors without learning (union rules_pcr).
+        "rate_rules_cr": (reuse_both_long, RateRules()),
         # Kitsune's detector on our damped per-entity statistics (its AfterImage
         # counterpart): every evidence feature of both sides, no baselines.
         "kitnet_local": (raw_all, KitNET()),
         "flow_clf": (flow_cols, hgb(None)),
+        # Apollon (Paya et al., 2024) on the same per-flow statistics: a bandit over a
+        # pool of classifiers per traffic cluster.
+        "apollon": (flow_cols, ApollonFlow(random_state=0)),
         **proteus_detectors(specs, rules, src_rules, raw, raw_of, cst),
     }
 
@@ -519,11 +598,11 @@ def proteus_detectors(specs, rules, src_rules, raw, raw_of, cst) -> dict:
     # Pair excess over the service's busiest normal pair (PROTEUS_PAIRBASE=1).
     pair = pair + [k for k in specs if k.startswith("spair__") and k.endswith("__x")]
 
-    def calmax(parts, keep=lambda c: True, mono=True):
+    def calmax(parts, keep=lambda c: True, mono=True, make=hgb):
         parts = [[c for c in cols if keep(c)] for cols in parts]
         parts = [cols for cols in parts if cols]
         cols = list(dict.fromkeys(c for cs in parts for c in cs))
-        return cols, CalibratedMax(cols, [(cs, hgb(cst(cs) if mono else None)) for cs in parts])
+        return cols, CalibratedMax(cols, [(cs, make(cst(cs) if mono else None)) for cs in parts])
 
     peer = raw + [k for k in specs if k.endswith("__xp") and not k.startswith("shost__")]
     parts = [rules, src_rules, pair, peer if len(peer) > len(raw) else raw]
@@ -531,9 +610,27 @@ def proteus_detectors(specs, rules, src_rules, raw, raw_of, cst) -> dict:
         "core_pair": (pair, hgb(cst(pair))),
         "proteus": calmax(parts),
         "proteus_cert": calmax(parts, keep=lambda c: _tau(c) >= 600),
+        # Certifiable against connection reuse too: only evidence that reuse cannot
+        # lower (payload bytes and distinct counts), at scales of 10 minutes and more.
+        "proteus_cert_r": calmax(parts, keep=lambda c: _tau(c) >= 600
+                                 and c.split("__")[1] in REUSE_SAFE),
+        # Certifiable against smaller requests as well: forward packets instead of payload
+        # bytes, at scales of 10 minutes and more (reuse discounted by the packet factor).
+        "proteus_cert_p": calmax(parts, keep=lambda c: _tau(c) >= 600
+                                 and c.split("__")[1] in PACKET_SAFE),
+        # Certifiable against smaller requests and, within the requests a service lets one
+        # connection carry, against reuse: connections and distinct counts, 10 minutes up.
+        "proteus_cert_f": calmax(parts, keep=lambda c: _tau(c) >= 600
+                                 and c.split("__")[1] in FLOW_SAFE),
+        # The same restriction on every time scale: no sub-core uses evidence that a
+        # free operation or connection reuse can lower.
+        "proteus2": calmax(parts, keep=lambda c: c.split("__")[1] in REUSE_SAFE),
         # The same four sub-cores without monotonicity constraints (price of
         # monotonicity for the combination itself, not only for one model).
         "proteus_free": calmax(parts, mono=False),
+        # The same four sub-cores as monotone linear models (non-negative logistic
+        # regression): what the trees add over the simplest monotone model.
+        "proteus_lin": calmax(parts, make=lambda c: MonotoneLogistic(monotonic_cst=c)),
     }
 
 
@@ -573,16 +670,64 @@ def alert_side(model, cols: list[str], X: np.ndarray) -> np.ndarray:
     parts = getattr(model, "parts", None)
     if not parts:
         return np.full(len(X), bool(cols) and all(c.startswith("shost") for c in cols))
-    subs = np.vstack([m.predict_proba(X[:, idx])[:, 1] for idx, m in parts])
+    if hasattr(model, "ref_"):  # calibrated maximum: the part that gives the maximum
+        subs = model.part_scores(X)
+    else:
+        subs = np.vstack([m.predict_proba(X[:, idx])[:, 1] for idx, m in parts])
     is_src = np.array([all(cols[i].startswith("shost") for i in idx) for idx, _ in parts])
     return is_src[subs.argmax(axis=0)]
 
 
 ENTITY_BUCKET = "10min"
+NO_CAMPAIGN = "(none)"  # row of a day without campaigns in campaigns.csv
+STRICT_MIN_FLOWS, STRICT_MIN_RECALL = 5, 0.01
+# Deployed configurations evaluated as one detector when every member is in the run.
+UNIONS = {"proteus_sys": ("proteus", "proteus_cert"),
+          "proteus_sys_r": ("proteus", "proteus_cert", "proteus_cert_r"),
+          # the two detectors that carry the detection and the damage of the three
+          "proteus_pcr": ("proteus", "proteus_cert_r"),
+          # with the certified detector on connections and distinct counts (certified
+          # against smaller requests too, and against reuse within each service's limit)
+          "proteus_pcf": ("proteus", "proteus_cert_f"),
+          # the same two detectors as rate thresholds, no learning
+          "rules_pcr": ("rate_rules_local", "rate_rules_cr"),
+          # with the certified detector on packets (robust to smaller requests too)
+          "proteus_pcp": ("proteus", "proteus_cert_p"),
+          # with the uncertified window-fidelity complement (evaluation.window_fidelity)
+          "proteus_w": ("proteus", "window_fidelity"),
+          "proteus_sys_rw": ("proteus", "proteus_cert", "proteus_cert_r", "window_fidelity"),
+          "proteus2_sys": ("proteus2", "proteus_cert_r")}
+
+
+def persistent(alert: np.ndarray, test: pd.DataFrame, k: int = 2, n: int = 5) -> np.ndarray:
+    """Keep an alert only if its destination host has alerts in at least ``k`` distinct
+    minutes of the last ``n`` (the current one included)."""
+    idx = np.flatnonzero(alert)
+    if len(idx) == 0:
+        return alert
+    key = pd.util.hash_array(test["dst_ip"].iloc[idx].astype(str).to_numpy())
+    minute = (test["t_start"].iloc[idx].astype("int64") // 60_000_000).to_numpy()
+    g = pd.DataFrame({"k": key, "m": minute}).drop_duplicates().sort_values(["k", "m"])
+    kk, mm = g["k"].to_numpy(), g["m"].to_numpy()
+    ok = np.zeros(len(g), dtype=bool)
+    for j in range(k - 1, len(g)):  # alerted minutes are few
+        ok[j] = kk[j - k + 1] == kk[j] and mm[j] - mm[j - k + 1] < n
+    good = set(zip(kk[ok].tolist(), mm[ok].tolist()))
+    keep = np.fromiter(((a, b) in good for a, b in zip(key.tolist(), minute.tolist())),
+                       dtype=bool, count=len(idx))
+    out = np.zeros(len(alert), dtype=bool)
+    out[idx[keep]] = True
+    return out
 
 
 def evaluate(test: pd.DataFrame, scores: dict[str, np.ndarray], thresholds: dict,
-             sides: dict[str, np.ndarray] | None = None) -> pd.DataFrame:
+             sides: dict[str, np.ndarray] | None = None,
+             floors: dict[str, np.ndarray] | None = None,
+             export: dict | None = None) -> pd.DataFrame:
+    """``export``, if given, receives the alert of every flow and its side per
+    (model, target, kind), unions included. Threshold kinds may carry suffixes: ``+ent`` also requires the score to exceed
+    the per-row floor of the model in ``floors`` (the benign maximum of the flow's
+    destination on the other days); ``+k2n5`` requires persistence (``persistent``)."""
     camp = campaigns(test)
     hours = sum(
         (g["t_end"].max() - g["t_start"].min()).total_seconds() / 3600
@@ -593,15 +738,14 @@ def evaluate(test: pd.DataFrame, scores: dict[str, np.ndarray], thresholds: dict
                else np.zeros(len(test), dtype=bool))
     sus_src = test.loc[suspect, "src_ip"]
     rows = []
-    for (model, fpr, kind), thr in thresholds.items():
-        s = scores[model]
-        alert = s >= thr
+    masks: dict = {}
+
+    def emit(model, fpr, kind, alert, side) -> None:
         fa = test.loc[clean & alert]
         alarm_groups = fa.groupby(["day", "dst_ip", fa["t_start"].dt.floor("min")],
                                   observed=True).ngroups
         # Entity alarms: the alerted entity (source or destination host, by the
         # sub-core that fires) per ENTITY_BUCKET window.
-        side = (sides or {}).get(model.removesuffix("@certr").removesuffix("@cert"))
         is_src = (side[clean & alert] if side is not None
                   else np.zeros(len(fa), dtype=bool))
         ent = np.where(is_src, fa["src_ip"].astype(str), fa["dst_ip"].astype(str))
@@ -614,19 +758,104 @@ def evaluate(test: pd.DataFrame, scores: dict[str, np.ndarray], thresholds: dict
                 "entity_alarms_per_hour": entity_groups / hours,
                 "suspect_sources": int(sus_src.nunique()),
                 "suspect_detected": int(sus_src[alert[suspect]].nunique())}
+        if not camp:  # benign-only day: keep its false alarms (attack NO_CAMPAIGN)
+            for day in test["day"].astype(str).unique():
+                rows.append({**base, "day": day, "attack": NO_CAMPAIGN, "flows": 0,
+                             "detected": False, "flow_recall": np.nan, "ttd_s": np.nan,
+                             "detected_strict": False})
         for day, attack, idx in camp:
             hit = alert[test.index.get_indexer(idx)]
             start = test.loc[idx, "t_start"].min()
             ttd = ((test.loc[idx[hit], "t_end"].min() - start).total_seconds()
                    if hit.any() else np.nan)
             rows.append({**base, "day": day, "attack": attack, "flows": len(idx),
-                         "detected": bool(hit.any()), "flow_recall": hit.mean(), "ttd_s": ttd})
+                         "detected": bool(hit.any()), "flow_recall": hit.mean(), "ttd_s": ttd,
+                         # Not a stray alert: at least STRICT_MIN_FLOWS alerted flows
+                         # and STRICT_MIN_RECALL of the campaign.
+                         "detected_strict": bool(hit.sum() >= STRICT_MIN_FLOWS
+                                                 and hit.mean() >= STRICT_MIN_RECALL)})
+
+    for (model, fpr, kind), thr in thresholds.items():
+        s = scores[model]
+        alert = s >= thr
+        if "+ent" in kind:
+            alert &= s > floors[base_model(model)]
+        if "+k2n5" in kind:
+            alert = persistent(alert, test)
+        side = (sides or {}).get(base_model(model))
+        masks[(model, fpr, kind)] = (alert, side)
+        emit(model, fpr, kind, alert, side)
+        if export is not None:
+            export[(model, fpr, kind)] = (alert, side)
+    # The deployed system: an alert of any member, each at its own threshold.
+    for name, members in UNIONS.items():
+        for (model, fpr, kind) in [k for k in masks if k[0] == members[0]]:
+            got = [masks.get((m, fpr, kind)) for m in members]
+            if any(g is None for g in got):
+                continue
+            alert = np.logical_or.reduce([a for a, _ in got])
+            side = np.zeros(len(alert), dtype=bool)
+            done = np.zeros(len(alert), dtype=bool)
+            for a, sd in got:  # the side of the first member that alerts
+                if sd is not None:
+                    side[a & ~done] = sd[a & ~done]
+                done |= a
+            emit(name, fpr, kind, alert, side)
+            if export is not None:
+                export[(name, fpr, kind)] = (alert, side)
     return pd.DataFrame(rows)
+
+
+def save_alerts(path: Path, export: dict) -> None:
+    """Per-flow alerts of one test day (rows in the order of the day's file), for the
+    plain threshold kinds: ``<model>__<kind><target>`` and ``<model>__side``."""
+    arrays = {}
+    for (model, target, kind), (alert, side) in export.items():
+        if "+" in kind:
+            continue
+        key = model.replace("@", "__AT__")
+        arrays[f"{key}__{kind}{target:g}"] = alert
+        if side is not None:
+            arrays[f"{key}__side"] = side
+    path.parent.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(path, **arrays)
+
+
+def load_alerts(path: Path) -> dict[str, np.ndarray]:
+    with np.load(path) as z:
+        return {k.replace("__AT__", "@"): z[k] for k in z.files}
+
+
+def write_results(res: pd.DataFrame, out: Path) -> None:
+    """``campaigns.csv``, ``summary.csv`` and ``false_alarms.csv`` of a run, from the
+    rows of ``evaluate`` over its test days."""
+    res.to_csv(out / "campaigns.csv", index=False)
+    summary = (
+        res[res["attack"] != NO_CAMPAIGN]
+        .groupby(["model", "target_fpr", "threshold", "attack"], observed=True)
+        .agg(campaigns=("detected", "size"), detected=("detected", "sum"),
+             detected_strict=("detected_strict", "sum"),
+             flow_recall=("flow_recall", "mean"), median_ttd_s=("ttd_s", "median"))
+        .reset_index()
+    )
+    summary.to_csv(out / "summary.csv", index=False)
+    fa = (res.groupby(["model", "target_fpr", "threshold", "day"], observed=True)
+          [["benign_fpr", "alarms_per_hour", "entity_alarms_per_hour", "suspect_sources",
+            "suspect_detected"]]
+          .first().groupby(level=[0, 1, 2]).agg({"benign_fpr": "mean", "alarms_per_hour": "mean",
+                                                  "entity_alarms_per_hour": "mean",
+                                                  "suspect_sources": "sum",
+                                                  "suspect_detected": "sum"}))
+    fa.to_csv(out / "false_alarms.csv")
+    print(summary.to_string())
+    print(fa.to_string())
+
 
 
 def entity_threshold(tops: list[tuple], hours: float, budget: float) -> float:
     """Lowest threshold giving at most ``budget`` alarms per hour, an alarm being a
-    (day, destination host, minute) group with a clean flow at or above it."""
+    (day, entity, minute) group with a clean flow at or above it. The entity is the
+    destination host, or the source host for detectors that alert about sources."""
     groups = []
     for i, (sc, key, minute) in enumerate(tops):
         if len(sc) == 0:
@@ -642,6 +871,78 @@ def entity_threshold(tops: list[tuple], hours: float, budget: float) -> float:
     return float(np.nextafter(g[allowed], np.inf))
 
 
+def budget_threshold(test: str, day: Path, cols: list[str], model, budget: float,
+                     score_fn=None, cache: dict | None = None, key: str = "") -> float:
+    """Threshold of ``model`` for an alarm budget on ``day``, as the main evaluation
+    sets it for the detectors calibrated locally: the lowest that gives at most
+    ``budget`` alarms per hour over the clean benign traffic of the other days of the
+    network, an alarm being an alerted entity (the source host when the source
+    sub-core gives the maximum, else the destination host) in one minute. Only the
+    candidates of every day are scored: its top 2% clean flows by the first detector
+    asked with this ``key`` (the detectors of the different test days differ only in
+    the benign days they were calibrated on, so their top flows nearly coincide);
+    ``cache`` keeps them between calls, which is what makes the large network
+    affordable. ``score_fn`` gives the scores the threshold will be compared with
+    (default ``score``): the attackers pass theirs, so that they face a detector at its
+    operating point on their own scale."""
+    score_fn = score_fn or (lambda X: score(model, X))
+    cache = {} if cache is None else cache
+    tops, hours = [], 0.0
+    for d in days(test):
+        if d == day:
+            continue
+        if (key, d) not in cache:
+            ev, _ = evidence_b(test, d, columns=["src_ip", "dst_ip", "t_start", "t_end", "clean"])
+            clean = np.flatnonzero(ev["clean"].to_numpy())
+            sc = np.concatenate([np.asarray(score_fn(X), dtype=np.float64)
+                                 for X in score_batches(cache_parts(test, d), cols)])[clean]
+            rows = clean[sc >= (np.quantile(sc, 0.98) if len(sc) else np.inf)]
+            ev = ev.iloc[rows]
+            cache[(key, d)] = {
+                "X": read_rows(cache_parts(test, d), rows, cols).to_numpy(np.float32),
+                "dkey": pd.util.hash_array(ev["dst_ip"].astype(str).to_numpy()).astype(np.uint64),
+                "skey": pd.util.hash_array(ev["src_ip"].astype(str).to_numpy()).astype(np.uint64),
+                "minute": (ev["t_start"].astype("int64") // 60_000_000).to_numpy().astype(np.uint64),
+                "hours": 0.0,
+            }
+            full, _ = evidence_b(test, d, columns=["t_start", "t_end"])
+            cache[(key, d)]["hours"] = (full["t_end"].max() - full["t_start"].min()).total_seconds() / 3600
+            del ev, full
+        c = cache[(key, d)]
+        X = np.asarray(c["X"], dtype=np.float32)
+        side = alert_side(model, cols, X)
+        tops.append((np.asarray(score_fn(X), dtype=np.float64),
+                     np.where(side, c["skey"], c["dkey"]), c["minute"]))
+        hours += c["hours"]
+    return entity_threshold(tops, hours, budget)
+
+
+def select_rule_features(X: pd.DataFrame, y: np.ndarray, k: int) -> list[str]:
+    """The ``k`` features that best separate attack from benign flows on their own
+    (area under the ROC curve of each feature as a score), on the training network."""
+    from sklearn.metrics import roc_auc_score
+
+    auc = {c: roc_auc_score(y, np.nan_to_num(X[c].to_numpy(np.float64), nan=-1e9))
+           for c in X.columns}
+    return sorted(auc, key=auc.get, reverse=True)[:k]
+
+
+def write_manifest(out: Path, args) -> None:
+    """What produced a run: arguments, PROTEUS_* environment, code version."""
+    import subprocess
+    import sys
+
+    try:
+        commit = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=False,
+                                cwd=Path(__file__).parent).stdout.strip() or None
+    except OSError:
+        commit = None
+    info = {"argv": sys.argv[1:], "args": {k: str(v) for k, v in vars(args).items()},
+            "env": {k: v for k, v in os.environ.items() if k.startswith("PROTEUS_")},
+            "commit": commit, "started": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
+    (out / "run.json").write_text(json.dumps(info, indent=1))
+
+
 # ---------------------------------------------------------------- main
 
 def main() -> None:
@@ -652,6 +953,10 @@ def main() -> None:
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--baseline", choices=["loo", "prior"], default="loo")
     ap.add_argument("--mask", choices=["labels", "none"], default="labels")
+    ap.add_argument("--calibration", choices=["loo", "prior"], default="loo",
+                    help="days that calibrate each test day (thresholds, benign distributions, "
+                         "budgets): every other day, or only the earlier ones (the first day is "
+                         "then a warm-up and is not evaluated)")
     ap.add_argument("--models", nargs="*", default=None,
                     help="only these detectors (default: all)")
     ap.add_argument("--tag", default="", help="suffix for the output directory")
@@ -663,8 +968,15 @@ def main() -> None:
                     help="restrict training to these capture days (file stems)")
     ap.add_argument("--test-days", nargs="*", default=None,
                     help="restrict testing to these capture days (file stems)")
-    ap.add_argument("--balance", choices=["cap", "type", "type_entity", "none"], default="cap",
+    ap.add_argument("--balance", choices=["cap", "type", "type_entity", "campaign", "none"], default="cap",
                     help="class balance of the training set (see BALANCE)")
+    ap.add_argument("--extra-runs", type=Path, nargs="*", default=[],
+                    help="with --reuse: more runs of the same pair to take fitted models from")
+    ap.add_argument("--export-alerts", action="store_true",
+                    help="write the alert of every flow per detector (alerts/<day>.npz)")
+    ap.add_argument("--alert-variants", action="store_true",
+                    help="local detectors (needs --entity-budgets): also evaluate a "
+                         "per-destination floor (+ent) and persistence (+k2n5)")
     ap.add_argument("--exclude-saturated", type=float, default=None,
                     help="calibrated maxima drop sub-cores that cannot reach this FPR on "
                          "local benign traffic (saturated); default keeps all")
@@ -675,6 +987,8 @@ def main() -> None:
                     help="also evaluate thresholds calibrated on the training network "
                          "(known not to transfer; slow because of the many alerts)")
     args = ap.parse_args()
+    if args.alert_variants and not args.entity_budgets:
+        raise SystemExit("--alert-variants needs --entity-budgets")
     BASELINE.update(mode=args.baseline, mask=args.mask)
     BALANCE.update(mode=args.balance)
     rng = np.random.default_rng(args.seed)
@@ -682,14 +996,20 @@ def main() -> None:
     if args.tag:
         out = out.with_name(f"{out.name}__{args.tag}")
     out.mkdir(parents=True, exist_ok=True)
+    write_manifest(out, args)
 
     t0 = time.time()
     if args.reuse is not None:
         from proteus.evaluation.poisoning import combined
 
         fitted = load_models(args.reuse)
+        for extra in args.extra_runs:  # same train/test pair, other detectors
+            fitted = {**load_models(extra), **fitted}
         _, specs = evidence_b(args.test, days(args.test)[0], columns=["clean"])
         fresh = detectors(specs, [])  # local detectors are fitted per test day anyway
+        if "rate_rules_sel" in (args.models or []) and "rate_rules_sel" not in fitted:
+            raise SystemExit("rate_rules_sel needs its features selected on the training "
+                             "network: run it without --reuse first")
         models = {n: fresh[n] if (n not in fitted and n in fresh) else combined(fitted, n)
                   for n in (args.models or list(fitted))}
         thresholds = {}
@@ -705,8 +1025,15 @@ def main() -> None:
         models, thresholds, checks = {}, {}, {}
         chosen = detectors(specs, flow_cols)
         if args.models:
+            unknown = sorted(set(args.models) - set(chosen))
+            if unknown:
+                raise SystemExit(f"unknown models {unknown} (evidence {EVIDENCE_VERSION}); "
+                                 f"available: {sorted(chosen)}")
             chosen = {k: v for k, v in chosen.items() if k in args.models}
         for name, (cols, model) in chosen.items():
+            if name == "rate_rules_sel":
+                cols = select_rule_features(tr.loc[fit, cols], y[fit], SEL_K)
+                print(f"  rate_rules_sel keeps {cols}", flush=True)
             X = tr[cols].to_numpy(np.float32)
             if isinstance(model, CalibratedMax):
                 # Sub-cores on the labelled training network; the benign CDFs are
@@ -744,6 +1071,8 @@ def main() -> None:
         for _, m in models.values():
             if isinstance(m, CalibratedMax):
                 m.exclude_fpr = args.exclude_saturated
+    # Causal calibration over causal baselines: the first day has no baseline of its own.
+    warm = int(args.calibration == "prior" and args.baseline == "prior")
     # Pass 1: score every test day; keep a sample of clean benign scores per day.
     test_days = [d for d in days(args.test) if not args.test_days or d.stem in args.test_days]
     local = {n: c for n, (c, m) in models.items() if n in LOCAL or getattr(m, "local", False)}
@@ -753,6 +1082,9 @@ def main() -> None:
     top_of: dict = {}  # day -> model -> (top clean scores, dst key, minute)
     day_sides: dict = {}  # day -> model -> alert about the source host
     hours_of: dict = {}
+    local_scores: dict = {}  # day -> spilled scores of the local detectors (pass 3)
+    local_thr: dict = {}  # (day, model, fpr) -> local threshold, for the alert variants
+    budget_cand: dict = {}  # day -> spilled candidate flows for their budgets (pass 3)
     for day in test_days:
         # Only metadata in full; every model is scored on its own columns, in batches
         # of rows (a 2018 day with every model's columns does not fit in memory).
@@ -770,14 +1102,18 @@ def main() -> None:
             mono = getattr(m, "monotonic_cst", None) is not None
             sl = slack(c, specs, EXPORT_TIMEOUT_S, TIMER_S).astype(np.float32) if mono else None
             cst = np.asarray(m.monotonic_cst) if mono else None
-            acc: dict[str, list] = {"s": [], "side": [], "cert": [], "certr": []}
+            acc: dict[str, list] = {"s": [], "side": [], "cert": [], "certr": [], "certk": []}
+            lk_all, at = log_requests(ev["dst_port"].to_numpy()), 0
             for X in score_batches(path, c):
                 acc["s"].append(score(m, X).astype(np.float32))
                 acc["side"].append(alert_side(m, c, X))
+                lk, at = lk_all[at:at + len(X)], at + len(X)
                 if mono:  # certified: worst case over every free-operation variant
                     acc["cert"].append(score(m, worst_case_features(X, cst, sl)).astype(np.float32))
-                    if "cert" in n:  # also against connection reuse
+                    if "cert" in n:  # also against connection reuse: any, or within limits
                         acc["certr"].append(score(m, reuse_worst_case(X, c, cst, sl)
+                                                  ).astype(np.float32))
+                        acc["certk"].append(score(m, reuse_worst_case(X, c, cst, sl, log_k=lk)
                                                   ).astype(np.float32))
             scores[n] = np.concatenate(acc["s"])
             sides[n] = np.concatenate(acc["side"])
@@ -785,11 +1121,13 @@ def main() -> None:
                 scores[f"{n}@cert"] = np.concatenate(acc["cert"])
             if acc["certr"]:
                 scores[f"{n}@certr"] = np.concatenate(acc["certr"])
+            if acc["certk"]:
+                scores[f"{n}@certk"] = np.concatenate(acc["certk"])
         day_sides[day] = sides
         clean_idx = np.flatnonzero(ev["clean"].to_numpy())
         pick = rng.choice(clean_idx, min(len(clean_idx), 1_000_000), replace=False)
         benign_sample[day] = {n: s_[pick] for n, s_ in scores.items()
-                              if not n.endswith(("@cert", "@certr"))}
+                              if not n.endswith(CERT_SUFFIXES)}
         # Spilled to disk: ten 2018 days of scores (7 M rows x ~14 score columns each)
         # do not fit in memory next to everything else.
         np.savez(spill / f"{day.stem}.npz", **{k.replace("@", "__AT__"): v
@@ -802,7 +1140,7 @@ def main() -> None:
             hours_of[day] = (ev["t_end"].max() - ev["t_start"].min()).total_seconds() / 3600
             top_of[day] = {}
             for n, s_ in scores.items():
-                if n.endswith(("@cert", "@certr")):
+                if n.endswith(CERT_SUFFIXES):
                     continue
                 sc = s_[clean]
                 cut = np.quantile(sc, 0.99) if len(sc) else np.inf
@@ -826,17 +1164,20 @@ def main() -> None:
     # the test network (no attack labels needed in deployment, only benign traffic).
     results = []
     for day in test_days:
-        others = [d for d in test_days if d != day]
+        others = reference_days(test_days, day, args.calibration, warm)
+        # A warm-up day (no earlier day to calibrate on) is not evaluated; its local
+        # detectors, fitted on its own benign sample, only pick its candidate flows.
+        fit_days = others or [day]
         ev, _ = evidence_b(args.test, day, columns=meta_cols)
         path = cache_parts(args.test, day)
         with np.load(day_scores.pop(day)) as z:
             scores = {k.replace("__AT__", "@"): z[k] for k in z.files}
         # Unsupervised detectors fitted on the test network's own benign traffic of the
         # other days; their reference scores are those of the same benign sample.
-        refs = {}
+        refs, local_sides = {}, {}
         for n, c in local.items():
             m = copy.deepcopy(models[n][1]).fit(
-                np.concatenate([benign_feats[d][c].to_numpy() for d in others]))
+                np.concatenate([benign_feats[d][c].to_numpy() for d in fit_days]))
             if isinstance(m, RateRules) and getattr(m, "monotonic_cst", None) is None:
                 # A maximum of per-feature benign CDFs is non-decreasing in every
                 # feature, so rate thresholds are certifiable on conserved evidence.
@@ -844,62 +1185,162 @@ def main() -> None:
             mono = getattr(m, "monotonic_cst", None) is not None
             cst = np.asarray(m.monotonic_cst) if mono else None
             sl = slack(c, specs, EXPORT_TIMEOUT_S, TIMER_S).astype(np.float32) if mono else None
-            acc: dict[str, list] = {"s": [], "cert": [], "certr": []}
+            acc: dict[str, list] = {"s": [], "cert": [], "certr": [], "certk": [], "side": []}
+            lk_all, at = log_requests(ev["dst_port"].to_numpy()), 0
             for X in score_batches(path, c):
                 acc["s"].append(m.score(X))
+                acc["side"].append(alert_side(m, c, X))
+                lk, at = lk_all[at:at + len(X)], at + len(X)
                 if mono:
                     acc["cert"].append(m.score(worst_case_features(X, cst, sl)))
                     if "cert" in n:
                         acc["certr"].append(m.score(reuse_worst_case(X, c, cst, sl)))
+                        acc["certk"].append(m.score(reuse_worst_case(X, c, cst, sl, log_k=lk)))
             scores[n] = np.concatenate(acc["s"])
+            local_sides[n] = np.concatenate(acc["side"])
             if acc["cert"]:
                 scores[f"{n}@cert"] = np.concatenate(acc["cert"])
             if acc["certr"]:
                 scores[f"{n}@certr"] = np.concatenate(acc["certr"])
-            refs[n] = np.concatenate([m.score(benign_feats[d][c].to_numpy()) for d in others])
+            if acc["certk"]:
+                scores[f"{n}@certk"] = np.concatenate(acc["certk"])
+            refs[n] = np.concatenate([m.score(benign_feats[d][c].to_numpy()) for d in fit_days])
+        if args.entity_budgets and local:
+            # Local detectors exist only once fitted on the other days, so their entity
+            # budgets are set in pass 3. Keep this day's scores and, as candidates for
+            # the alarms of the other days' detectors, the features of its top 1% clean
+            # flows by each local detector (the detectors differ only in the benign days
+            # they were fitted on, so their top flows nearly coincide).
+            loc = {k: v for k, v in scores.items()
+                   if base_model(k) in local}
+            loc.update({f"__side__{k}": v for k, v in local_sides.items()})
+            np.savez(spill / f"{day.stem}.local.npz", **{k.replace("@", "__AT__"): v
+                                                        for k, v in loc.items()})
+            local_scores[day] = spill / f"{day.stem}.local.npz"
+            clean_pos = np.flatnonzero(ev["clean"].to_numpy())
+            cand = []
+            for n in local:
+                sc = loc[n][clean_pos]
+                k = int(np.ceil(0.01 * len(sc)))
+                cut = np.quantile(sc, 0.99) if len(sc) else np.inf
+                top = np.flatnonzero(sc >= cut)
+                if len(top) > 2 * k:  # ties at the cut (saturated scores): keep the top k
+                    top = np.argsort(-sc, kind="stable")[:k]
+                    print(f"    {n}: ties at {cut:.6g}, candidates capped at {k}", flush=True)
+                cand.append(clean_pos[top])
+            cand = np.unique(np.concatenate(cand)) if cand else np.array([], dtype=np.int64)
+            union = sorted({c for cols in local.values() for c in cols})
+            feats = read_rows(path, cand, union).astype(np.float32)
+            feats["__key"] = pd.util.hash_array(
+                ev["dst_ip"].iloc[cand].astype(str).to_numpy()).astype(np.uint64)
+            feats["__minute"] = (ev["t_start"].iloc[cand].astype("int64")
+                                 // 60_000_000).to_numpy().astype(np.uint64)
+            feats["__skey"] = pd.util.hash_array(
+                ev["src_ip"].iloc[cand].astype(str).to_numpy()).astype(np.uint64)
+            feats.to_parquet(spill / f"{day.stem}.cand.parquet")
+            budget_cand[day] = spill / f"{day.stem}.cand.parquet"
+            del loc, feats
+        if not others:
+            day_sides.pop(day, None)
+            print(f"  warm-up {args.test}/{day.stem} at {time.time() - t0:.0f}s", flush=True)
+            del ev
+            continue
         th = {k: v for k, v in thresholds.items() if k[0] not in local}
-        for n in [k for k in scores if not k.endswith(("@cert", "@certr"))]:
+        for n in [k for k in scores if not k.endswith(CERT_SUFFIXES)]:
             if n in refs:
                 ref = refs[n]
             else:
                 ref = np.concatenate([benign_sample[d][n] for d in others])
             for fpr in FPRS:
                 th[(n, fpr, "local")] = np.quantile(ref, 1 - fpr, method="higher")
-        for n in top_of.get(day, {}):
+                local_thr[(day, n, fpr)] = th[(n, fpr, "local")]
+        for n in [k for k in top_of.get(day, {}) if k not in local]:  # local: pass 3
             for budget in args.entity_budgets:
                 th[(n, budget, "entity")] = entity_threshold(
                     [top_of[d][n] for d in others], sum(hours_of[d] for d in others), budget)
         # A certified alert uses the same threshold as the model it certifies.
         for (n, fpr, kind), v in list(th.items()):
-            for suffix in ("@cert", "@certr"):
+            for suffix in CERT_SUFFIXES:
                 if f"{n}{suffix}" in scores:
                     th[(f"{n}{suffix}", fpr, kind)] = v
-        results.append(evaluate(ev, scores, th, day_sides.pop(day, None)))
+        exported = {} if args.export_alerts else None
+        results.append(evaluate(ev, scores, th, {**(day_sides.pop(day, None) or {}),
+                                                 **local_sides}, export=exported))
+        if exported is not None:
+            save_alerts(out / "alerts" / f"{day.stem}.npz", exported)
         print(f"  evaluated {args.test}/{day.stem} at {time.time() - t0:.0f}s", flush=True)
         del ev
+
+    # Pass 3: entity budgets of the local detectors. Each day's detector (fitted on the
+    # benign traffic of the other days, as for the local thresholds) scores the
+    # candidate flows of the other days; the threshold is the lowest giving at most
+    # the budget of (destination, minute) alarms on them. No labels are used.
+    cands = {d: pd.read_parquet(p_) for d, p_ in budget_cand.items()}
+    for day in list(local_scores):
+        others = reference_days(test_days, day, args.calibration, warm)
+        if not others:
+            local_scores.pop(day)
+            continue
+        ev, _ = evidence_b(args.test, day, columns=meta_cols)
+        with np.load(local_scores.pop(day)) as z:
+            scores = {k.replace("__AT__", "@"): z[k] for k in z.files}
+        sides3 = {k.removeprefix("__side__"): scores.pop(k).astype(bool)
+                  for k in [k for k in scores if k.startswith("__side__")]}
+        th, floors = {}, {}
+        hours = sum(hours_of[d] for d in others)
+        dkey = pd.util.hash_array(ev["dst_ip"].astype(str).to_numpy()).astype(np.uint64)
+        for n, c in local.items():
+            m = copy.deepcopy(models[n][1]).fit(
+                np.concatenate([benign_feats[d][c].to_numpy() for d in others]))
+            tops = []
+            for d in others:  # an alarm is about the alerted entity: source or destination
+                Xc = cands[d][c].to_numpy()
+                src_side = alert_side(m, c, Xc)
+                ent = np.where(src_side, cands[d]["__skey"].to_numpy(),
+                               cands[d]["__key"].to_numpy())
+                tops.append((np.asarray(m.score(Xc)), ent, cands[d]["__minute"].to_numpy()))
+            if args.alert_variants:
+                # Benign maximum of each destination on the other days (among their top
+                # clean flows; a destination absent from them stays below any threshold).
+                mx = pd.concat([pd.Series(np.asarray(m.score(cands[d][c].to_numpy())),
+                                          index=cands[d]["__key"].to_numpy())
+                                for d in others]).groupby(level=0).max()
+                floors[n] = mx.reindex(dkey).fillna(-np.inf).to_numpy()
+                for fpr in FPRS:
+                    v = local_thr[(day, n, fpr)]
+                    for m_ in (n, *(f"{n}{s}" for s in CERT_SUFFIXES)):
+                        if m_ in scores:
+                            for kind in ("local+ent", "local+k2n5", "local+ent+k2n5"):
+                                th[(m_, fpr, kind)] = v
+            for budget in args.entity_budgets:
+                v = entity_threshold(tops, hours, budget)
+                for m_ in (n, *(f"{n}{s}" for s in CERT_SUFFIXES)):
+                    if m_ in scores:
+                        th[(m_, budget, "entity")] = v
+        exported = {} if args.export_alerts else None
+        results.append(evaluate(ev, scores, th, sides3, floors=floors, export=exported))
+        if exported is not None:
+            save_alerts(out / "alerts" / f"{day.stem}.budgets.npz", exported)
+        print(f"  budgets {args.test}/{day.stem} at {time.time() - t0:.0f}s", flush=True)
+        for n in local:
+            print(f"    {n}: max {np.nanmax(scores[n]):.6g}, "
+                  + ", ".join(f"{b:g}/h > {th[(n, b, 'entity')]:.6g}" for b in args.entity_budgets),
+                  flush=True)
+        del ev, scores
+    del cands
 
     import shutil
 
     shutil.rmtree(spill, ignore_errors=True)
     res = pd.concat(results, ignore_index=True)
-    res.to_csv(out / "campaigns.csv", index=False)
-    summary = (
-        res.groupby(["model", "target_fpr", "threshold", "attack"], observed=True)
-        .agg(campaigns=("detected", "size"), detected=("detected", "sum"),
-             flow_recall=("flow_recall", "mean"), median_ttd_s=("ttd_s", "median"))
-        .reset_index()
-    )
-    summary.to_csv(out / "summary.csv", index=False)
-    fa = (res.groupby(["model", "target_fpr", "threshold", "day"], observed=True)
-          [["benign_fpr", "alarms_per_hour", "entity_alarms_per_hour", "suspect_sources",
-            "suspect_detected"]]
-          .first().groupby(level=[0, 1, 2]).agg({"benign_fpr": "mean", "alarms_per_hour": "mean",
-                                                  "entity_alarms_per_hour": "mean",
-                                                  "suspect_sources": "sum",
-                                                  "suspect_detected": "sum"}))
-    fa.to_csv(out / "false_alarms.csv")
-    print(summary.to_string())
-    print(fa.to_string())
+    # Every requested model must be in the results for every test day.
+    got = res.groupby("model", observed=True)["day"].nunique()
+    want = [n for n in models if not n.startswith("__")]
+    evaluated = sum(bool(reference_days(test_days, d, args.calibration, warm)) for d in test_days)
+    missing = [n for n in want if got.get(n, 0) < evaluated]
+    if missing:
+        raise SystemExit(f"incomplete run: {missing} lack results on some test day")
+    write_results(res, out)
 
 
 if __name__ == "__main__":
