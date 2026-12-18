@@ -60,6 +60,30 @@ the attacks on the per-flow shell, dpkt and NFStream for packet captures).
 Versions used for the paper: numpy 2.5.4, pandas 3.1.1, scikit-learn 1.9.1, scipy
 1.18.1, numba 0.68.1, pyarrow 26.0.1, adversarial-robustness-toolbox 1.20.1, dpkt 1.9.8, nfstream 6.6.0.
 
+## Try it on synthetic evidence
+
+No dataset needed. After installing, run:
+
+```sh
+python examples/certificate.py
+```
+
+```text
+threshold 0.496, alerts on 100.0% of the attack flows
+scales 10 s 600 s 3600 s    slack [24.     0.4    0.067]  alerts 100.0%  certified  98.0%
+scales 600 s 3600 s         slack [0.4   0.067]  alerts 100.0%  certified  99.3%
+```
+
+Output from a clean `python:3.12-slim` container (Python 3.12.16, commit `4b3db53`), in under two seconds; seeds are
+fixed. The example trains a monotone core on synthetic per-destination counters, sets a threshold on benign traffic
+at a false positive rate of 10⁻³ and checks which alerts survive the slack 2Δ/τ for an exporter timeout Δ = 120 s.
+
+What it shows: how the certificate works and why longer time scales leave a smaller slack.
+What it does **not** show: how often alerts are certified on real traffic. The synthetic attacks here are far from
+benign traffic, so almost every alert is certified. In the paper the certificate covers alerts in 10 of 24
+volumetric campaigns and scans at the alarm budget, and none on the captures with real backgrounds. The guarantee also holds only under
+the stated assumptions about the exporter; see [Concepts](https://antoniopaya22.github.io/proteus/concepts/).
+
 ## Command line
 
 Every experiment is one command (`proteus <command> --help` for its options):
