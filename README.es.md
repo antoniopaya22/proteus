@@ -64,6 +64,32 @@ Versiones usadas en el paper: numpy 2.5.4, pandas 3.1.1, scikit-learn 1.9.1, sci
 1.18.1, numba 0.68.1, pyarrow 26.0.1, adversarial-robustness-toolbox 1.20.1, dpkt 1.9.8,
 nfstream 6.6.0.
 
+## Probar con evidencia sintética
+
+No hace falta ningún conjunto de datos. Tras instalar, ejecuta:
+
+```sh
+python examples/certificate.py
+```
+
+```text
+threshold 0.496, alerts on 100.0% of the attack flows
+scales 10 s 600 s 3600 s    slack [24.     0.4    0.067]  alerts 100.0%  certified  98.0%
+scales 600 s 3600 s         slack [0.4   0.067]  alerts 100.0%  certified  99.3%
+```
+
+Salida en un contenedor limpio `python:3.12-slim` (Python 3.12.16, commit `4b3db53`), en menos de dos segundos; las
+semillas son fijas. El ejemplo entrena un núcleo monótono con contadores sintéticos por destino, fija el umbral con
+tráfico benigno para una tasa de falsos positivos de 10⁻³ y comprueba qué alertas sobreviven a la holgura 2Δ/τ con
+un tiempo de exportación Δ = 120 s.
+
+Qué muestra: cómo funciona el certificado y por qué las escalas de tiempo largas dejan menos holgura.
+Qué **no** muestra: con qué frecuencia se certifican las alertas en tráfico real. Aquí los ataques sintéticos están
+muy lejos del tráfico benigno, así que casi todas las alertas quedan certificadas. En el artículo el certificado
+cubre alertas en 10 de 24 campañas volumétricas y escaneos al presupuesto de alarmas, y ninguna en las capturas con tráfico de fondo real. La
+garantía, además, solo vale con los supuestos declarados sobre el exportador; consulta
+[Conceptos](https://antoniopaya22.github.io/proteus/es/concepts/).
+
 ## Línea de órdenes
 
 Cada experimento es una orden (`proteus <orden> --help` para sus opciones):
