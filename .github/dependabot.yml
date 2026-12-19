@@ -4,6 +4,10 @@ updates:
     directory: /
     schedule:
       interval: monthly
+    # One pull request for all actions: separate ones conflicted in the same files (#3).
+    groups:
+      actions:
+        patterns: ["*"]
   - package-ecosystem: pip
     directory: /
     schedule:
