@@ -41,7 +41,7 @@ packets = [
 ]
 dev = [
     "pytest",
-    "ruff",
+    "ruff==0.17.8",
 ]
 docs = [
     "mkdocs-material>=9.5",
