@@ -17,7 +17,9 @@ cite it as:
 ```
 
 If you use the code, please also mention the repository:
-<https://github.com/antoniopaya22/proteus>.
+<https://github.com/antoniopaya22/proteus>. To cite the software, use its
+Zenodo DOI, which always points to the latest archived version:
+[10.5281/zenodo.25008938](https://doi.org/10.5281/zenodo.25008938).
 
 ## Predecessor: Apollon
 

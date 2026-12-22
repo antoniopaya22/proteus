@@ -16,7 +16,9 @@ referencia se actualizará cuando se publique el manuscrito. Hasta entonces, cí
 ```
 
 Si usas el código, menciona también el repositorio:
-<https://github.com/antoniopaya22/proteus>.
+<https://github.com/antoniopaya22/proteus>. Para citar el software, usa su
+DOI de Zenodo, que siempre apunta a la última versión archivada:
+[10.5281/zenodo.25008938](https://doi.org/10.5281/zenodo.25008938).
 
 ## Predecesor: Apollon
 
