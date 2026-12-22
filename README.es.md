@@ -13,6 +13,7 @@
   <a href="https://antoniopaya22.github.io/proteus/es/"><img src="https://img.shields.io/badge/docs-online-244ded" alt="Documentación"></a>
   <img src="https://img.shields.io/badge/python-3.11%20|%203.12-244ded?logo=python&logoColor=white" alt="Python">
   <img src="https://img.shields.io/badge/paper-in%20preparation-f5a524" alt="Paper">
+  <a href="https://doi.org/10.5281/zenodo.25008938"><img src="https://img.shields.io/badge/Zenodo-10.5281%2Fzenodo.25008938-1682D4" alt="Zenodo"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-244ded" alt="Licencia"></a>
 </p>
 
@@ -165,6 +166,9 @@ población y de pares).
 > A. Payá González, S. Arroni del Riego. Proteus: Monotone Network Intrusion Detection
 > with Alerts Certified against Additive Traffic Manipulation. Manuscrito en preparación,
 > 2026.
+
+Para citar el software, usa su DOI de Zenodo, que siempre apunta a la última versión
+archivada: [10.5281/zenodo.25008938](https://doi.org/10.5281/zenodo.25008938).
 
 ## Contribuir
 
