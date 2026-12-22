@@ -1,6 +1,7 @@
 ---
 template: home.html
 title: Proteus
+seo_title: "Proteus: detección de intrusiones con alertas certificadas"
 hide:
   - navigation
   - toc

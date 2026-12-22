@@ -5,7 +5,10 @@ repo_url: https://github.com/antoniopaya22/proteus
 repo_name: antoniopaya22/proteus
 edit_uri: edit/main/website/
 docs_dir: website
-copyright: Copyright &copy; 2026 Antonio Payá González, Sergio Arroni del Riego
+copyright: Copyright &copy; 2026 <a href="https://antoniopaya22.github.io/">Antonio Payá González</a>, Sergio Arroni del Riego
+
+hooks:
+  - overrides/seo.py
 
 theme:
   name: material
