@@ -12,7 +12,7 @@
   <a href="https://github.com/antoniopaya22/proteus/actions/workflows/ci.yml"><img src="https://github.com/antoniopaya22/proteus/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://antoniopaya22.github.io/proteus/es/"><img src="https://img.shields.io/badge/docs-online-244ded" alt="Documentación"></a>
   <img src="https://img.shields.io/badge/python-3.11%20|%203.12-244ded?logo=python&logoColor=white" alt="Python">
-  <img src="https://img.shields.io/badge/paper-in%20preparation-f5a524" alt="Paper">
+  <img src="https://img.shields.io/badge/paper-submitted-f5a524" alt="Paper">
   <a href="https://doi.org/10.5281/zenodo.25008938"><img src="https://img.shields.io/badge/Zenodo-10.5281%2Fzenodo.25008938-1682D4" alt="Zenodo"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-244ded" alt="Licencia"></a>
 </p>
@@ -45,7 +45,7 @@ escaneos al presupuesto de alarmas, y ninguna en las capturas con tráfico de fo
 real); lo que le queda al atacante, ir más despacio, desde más orígenes o con
 peticiones más pequeñas, se mide como la **frontera de daño**.
 
-El paper está en preparación. La documentación completa, en inglés y en español, está en
+El artículo está enviado a una revista. La documentación completa, en inglés y en español, está en
 **https://antoniopaya22.github.io/proteus/es/**.
 
 ## Instalación
@@ -164,8 +164,8 @@ población y de pares).
 ## Cita
 
 > A. Payá González, S. Arroni del Riego. Proteus: Monotone Network Intrusion Detection
-> with Alerts Certified against Additive Traffic Manipulation. Manuscrito en preparación,
-> 2026.
+> with Alerts Certified against Additive Traffic Manipulation. Manuscrito enviado para su
+> publicación, 2026.
 
 Para citar el software, usa su DOI de Zenodo, que siempre apunta a la última versión
 archivada: [10.5281/zenodo.25008938](https://doi.org/10.5281/zenodo.25008938).

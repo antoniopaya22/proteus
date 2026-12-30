@@ -12,7 +12,7 @@
   <a href="https://github.com/antoniopaya22/proteus/actions/workflows/ci.yml"><img src="https://github.com/antoniopaya22/proteus/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://antoniopaya22.github.io/proteus/"><img src="https://img.shields.io/badge/docs-online-244ded" alt="Documentation"></a>
   <img src="https://img.shields.io/badge/python-3.11%20|%203.12-244ded?logo=python&logoColor=white" alt="Python">
-  <img src="https://img.shields.io/badge/paper-in%20preparation-f5a524" alt="Paper">
+  <img src="https://img.shields.io/badge/paper-submitted-f5a524" alt="Paper">
   <a href="https://doi.org/10.5281/zenodo.25008938"><img src="https://img.shields.io/badge/Zenodo-10.5281%2Fzenodo.25008938-1682D4" alt="Zenodo"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-244ded" alt="License"></a>
 </p>
@@ -43,7 +43,7 @@ paper it covers alerts in 10 of 24 volumetric campaigns and scans at the alarm b
 and none on the captures with real backgrounds); what is left to the attacker, going slower, from more sources or with
 smaller requests, is measured as the **harm frontier**.
 
-The paper is in preparation. Full documentation, in English and Spanish, at
+The paper has been submitted for publication. Full documentation, in English and Spanish, at
 **https://antoniopaya22.github.io/proteus/**.
 
 ## Installation
@@ -156,8 +156,8 @@ Proteus-cert), `PROTEUS_TIMER_S` (re-scoring period δ in the certificate slack)
 ## Citation
 
 > A. Payá González, S. Arroni del Riego. Proteus: Monotone Network Intrusion Detection
-> with Alerts Certified against Additive Traffic Manipulation. Manuscript in preparation,
-> 2026.
+> with Alerts Certified against Additive Traffic Manipulation. Manuscript submitted for
+> publication, 2026.
 
 To cite the software itself, use its Zenodo DOI, which always points to the latest archived
 version: [10.5281/zenodo.25008938](https://doi.org/10.5281/zenodo.25008938).
