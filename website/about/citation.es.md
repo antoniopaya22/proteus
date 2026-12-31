@@ -1,17 +1,18 @@
 # Cómo citar Proteus
 
-Proteus se describe en un manuscrito en preparación. El título es provisional y la
+Proteus se describe en un manuscrito enviado a una revista. El título es provisional y la
 referencia se actualizará cuando se publique el manuscrito. Hasta entonces, cítalo así:
 
 > A. Payá González, S. Arroni del Riego. *Proteus: Monotone Network Intrusion Detection with
-> Alerts Certified against Additive Traffic Manipulation*. Manuscrito en preparación, 2026.
+> Alerts Certified against Additive Traffic Manipulation*. Manuscrito enviado para su
+> publicación, 2026.
 
 ```bibtex
 @unpublished{paya2026proteus,
   title  = {Proteus: Monotone Network Intrusion Detection with Alerts Certified against Additive Traffic Manipulation},
   author = {Pay{\'a} Gonz{\'a}lez, Antonio and Arroni del Riego, Sergio},
   year   = {2026},
-  note   = {Manuscript in preparation}
+  note   = {Manuscript submitted for publication}
 }
 ```
 

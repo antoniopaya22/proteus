@@ -1,5 +1,5 @@
 cff-version: 1.2.0
-message: "If you use this software, please cite it as below. A paper is in preparation."
+message: "If you use this software, please cite it as below. A paper has been submitted for publication."
 title: "Proteus: Monotone Network Intrusion Detection with Alerts Certified against Additive Traffic Manipulation"
 type: software
 license: Apache-2.0

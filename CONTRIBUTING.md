@@ -1,7 +1,7 @@
 # Contributing
 
 Thank you for your interest in Proteus. This is research code that accompanies a
-manuscript in preparation. Bug reports, questions about the method and fixes are
+submitted manuscript. Bug reports, questions about the method and fixes are
 welcome; larger changes are best discussed in an issue first.
 
 ## Development setup
